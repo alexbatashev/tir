@@ -522,64 +522,7 @@ pub let demand_branch_outputs: List<Rule> = {
     List(output)
 };
 
-extract rust scope => "@ct";
-extract rust cfg_regions => "@ct";
-extract rust cfg_func_owner => "@ct";
-extract rust cfg_graph => "@ct";
-extract rust cfg_reach => "@ct";
-extract rust cfg_derived => "@ct";
-extract rust cfg_not_dom_producer => "@ct";
-extract rust cfg_dom_producer => "@ct";
-extract rust cfg_non_idom_producer => "@ct";
-extract rust cfg_idom_producer => "@ct";
-extract rust cfg_nat_loops => "@ct";
-extract rust cfg_nat_nesting => "@ct";
-extract rust cfg_nat_non_parent => "@ct";
-extract rust cfg_nat_tree => "@ct";
-extract rust cfg_nat_top => "@ct";
-extract rust cfg_scope_nodes => "@ct";
-extract rust cfg_scope_edges => "@ct";
-extract rust cfg_irred_paths => "@ct";
-extract rust cfg_irred_scc => "@ct";
-extract rust cfg_irred_loops => "@ct";
-extract rust state_types => "@ct";
-extract rust cfg_mem_types => "@ct";
-extract rust cfg_mem_state => "@ct";
-extract rust cfg_mem_private => "@ct";
-extract rust cfg_mem_ops => "@ct";
-extract rust dag_contract => "@ct";
-extract rust dag_edges => "@ct";
-extract rust dag_topo_steps => "@ct";
-extract rust dag_topo_rank_producer => "@ct";
-extract rust dag_not_dom_producer => "@ct";
-extract rust dag_dom_producer => "@ct";
-extract rust dag_non_ipdom_producer => "@ct";
-extract rust dag_ipdom_producer => "@ct";
-extract rust loop_info => "@ct";
-extract rust loop_exits => "@ct";
-extract rust loop_shape => "@ct";
-extract rust loop_tail => "@ct";
-extract rust dag_out_edges => "@ct";
-extract rust dag_branches => "@ct";
-extract rust branch_reach => "@ct";
-extract rust branch_arms => "@ct";
-extract rust branch_classify => "@ct";
-extract rust control_tree => "@ct";
-extract rust hammock_outer => "@ct";
-extract rust hammock_top => "@ct";
-extract rust ssa_defs => "@ct";
-extract rust ssa_used => "@ct";
-extract rust ssa_dead_args => "@ct";
-extract rust ssa_dead_edge_uses => "@ct";
-extract rust demand_block => "@ct";
-extract rust demand_liveness => "@ct";
-extract rust demand_loops => "@ct";
-extract rust demand_loop_ports => "@ct";
-extract rust demand_branches => "@ct";
-extract rust demand_branch_outputs => "@ct";
-
 pub let analyze = memo |root: OperationId| {
-    (
         Schedule::Seq(List(
             Schedule::Saturate(scope),
             Schedule::Saturate(cfg_regions),
@@ -636,43 +579,5 @@ pub let analyze = memo |root: OperationId| {
             Schedule::Saturate(demand_loop_ports),
             Schedule::Saturate(demand_branches),
             Schedule::Saturate(demand_branch_outputs),
-        )),
-        {
-            ops: "ScopeOp",
-            modules: "ModuleOp",
-            ArmBlock: "ArmBlock",
-            BlockLiveIn: "BlockLiveIn",
-            BlockVarWrite: "BlockVarWrite",
-            BranchOutput: "BranchOutput",
-            BranchReadsMem: "BranchReadsMem",
-            CfgEdge: "CfgEdge",
-            CfgReachable: "CfgReachable",
-            CfgReachableExit: "CfgReachableExit",
-            CfgRegion: "CfgRegion",
-            DagEdge: "DagEdge",
-            DagEntry: "DagEntry",
-            DagHasIpdom: "DagHasIpdom",
-            DagIpdom: "DagIpdom",
-            DagNode: "DagNode",
-            DagStrictDom: "DagStrictDom",
-            DagTopoRank: "DagTopoRank",
-            DeadBlockArg: "DeadBlockArg",
-            EdgeAssign: "EdgeAssign",
-            HammockMember: "HammockMember",
-            IrredLoop: "IrredLoop",
-            IrredScc: "IrredScc",
-            LoopCarried: "LoopCarried",
-            LoopExit: "LoopExit",
-            LoopExitOnly: "LoopExitOnly",
-            LoopMultiExit: "LoopMultiExit",
-            NatLoopHeader: "NatLoopHeader",
-            OrderedForInRegion: "OrderedForInRegion",
-            RegionChain: "RegionChain",
-            SeseBranch: "SeseBranch",
-            TailLoop: "TailLoop",
-            TopHammock: "TopHammock",
-            UnthreadedMemOp: "UnthreadedMemOp",
-            ValueDefBlock: "ValueDefBlock",
-        },
-    )
+        ))
 };

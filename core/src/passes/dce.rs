@@ -26,32 +26,5 @@ impl Pass for DeadCodeEliminationPass {
         "dce"
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        if !context.has_operation(op) {
-            return Ok(());
-        }
-        let facts = value_info::analyze(context, op)?;
-        let bindings = facts.bindings();
-        let tables = bindings.iter().map(|&(_, t)| t).collect::<Vec<_>>();
-        let (mut db, cloned) = context
-            .eqsat_database_with_tables(&tables)
-            .map_err(rule_error)?;
-        let inputs = bindings
-            .iter()
-            .zip(&cloned)
-            .map(|(&(name, _), table)| (name, table))
-            .collect::<Vec<_>>();
-        let mut program =
-            generated::Program::load_with_tables(&mut db, &inputs).map_err(rule_error)?;
-        program.run_dce().map_err(rule_error)?;
-        let removals = program
-            .dce_dead()
-            .map(|row| {
-                row.map(|(id,)| context.get_op(OpId::from_number(id.raw())))
-                    .map_err(rule_error)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(program);
-        erase_operations(context, removals)
-    }
+    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {}
 }

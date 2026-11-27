@@ -297,24 +297,7 @@ pub let live_in_state: List<Rule> = {
     List(read, forwarded, nested_yield, outgoing)
 };
 
-extract rust recovery_scope => "@ct";
-extract rust dependency_paths => "@ct";
-extract rust dependency_depth => "@ct";
-extract rust live_result_bindings => "@ct";
-extract rust graph_demand_producer => "@ct";
-extract rust deferred_ops => "@ct";
-extract rust theta_bodies => "@ct";
-extract rust deferred_reads => "@ct";
-extract rust capture_sites => "@ct";
-extract rust capture_legality => "@ct";
-extract rust feedback_captures => "@ct";
-extract rust delayed_ops => "@ct";
-extract rust execution_parts => "@ct";
-extract rust local_state => "@ct";
-extract rust live_in_state => "@ct";
-
 pub let recover = memo |root: OperationId| {
-    (
         Schedule::Seq(List(
             Schedule::Saturate(analysis::cfg::state_types),
             Schedule::Saturate(recovery_scope),
@@ -333,14 +316,4 @@ pub let recover = memo |root: OperationId| {
             Schedule::Saturate(local_state),
             Schedule::Saturate(live_in_state),
         )),
-        {
-            GraphExecution: "GraphExecution",
-            GraphFeedbackCapture: "GraphFeedbackCapture",
-            GraphLiveInState: "GraphLiveInState",
-            GraphNeededPort: "GraphNeededPort",
-            GraphNeededResult: "GraphNeededResult",
-            UndemandedGraphEffect: "UndemandedGraphEffect",
-            UnsupportedGraphCapture: "UnsupportedGraphCapture",
-        },
-    )
 };
