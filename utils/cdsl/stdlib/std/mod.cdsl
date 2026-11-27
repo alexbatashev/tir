@@ -4,3 +4,5 @@ pub mod bigint;
 pub mod int;
 pub mod ir;
 pub mod bits;
+
+pub use core::{CostModel, saturate, extract};

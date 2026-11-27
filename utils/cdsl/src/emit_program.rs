@@ -1,24 +1,29 @@
 //! Direct Rust printer for TIR relational programs & catalogs
 //! (`OutputKind::Program` and `OutputKind::Catalog`).
 //!
-//! Emits `OperationId`, `ValueId`, `ValueRef<T>`, `OperationKind`, `Class<T>`,
-//! `Index<K, R>`, eq-sort enums + TermDag decoders + `lookup_*`/`rows_*`/`index_*_by_result`,
-//! auto-linked `NativeDeclaration`s, `bind_*` extern binders, `table_*` getters,
+//! Emits newtypes driven by `extract rust`/`extract egglog`, `Class<T>`,
+//! `Index<K, R>`, eq-sort enums + container codecs + TermDag decoders +
+//! `entry_*`/`lookup_*`/`rows_*`/`index_*_by_result`, auto-linked
+//! `NativeDeclaration`s, `bind_*` extern binders, `table_*` getters,
 //! `install_schema`, `attach`, `Program<'db>`, schedules, `RuleCollection`s,
-//! and cached `memo` functions (table-returning, query-returning, and scalar-returning) —
-//! with ZERO string templates in `.cdsl` files!
+//! equality-saturation drivers, and cached `memo` functions — with ZERO
+//! hardcoded domain types or string templates in `.cdsl` files!
 
-use std::fmt::Write;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 use crate::{
     check::Signature,
-    core::{Lit, PrimOp},
+    core::{ExtractSpec, ExtractTarget, Lit, Neutral, PrimOp, Sym, Value},
     erase::{
         MlCodec, MlDecl, MlEqEnum, MlExpr, MlExtern, MlLinkedOp, MlMemoBody, MlProgram,
         MlProgramBundle, MlProgramMemo, MlRuleCollection, MlScheduleDecl, MlTable, MlValueTy,
-        to_snake,
+        is_cost_model_type, is_rewrite_list_type, to_snake,
     },
-    tegg::IrSchedule,
+    nbe,
+    tegg::{ContainerKind, IrSchedule},
 };
 
 fn pascal_from_snake(s: &str) -> String {
@@ -56,23 +61,78 @@ fn emit_byte_literal(bytes: &[u8], out: &mut String) {
     out.push('"');
 }
 
+fn container_kind_path(kind: ContainerKind) -> &'static str {
+    match kind {
+        ContainerKind::Vec => "::tir_egglog::sort::VecKind",
+        ContainerKind::Set => "::tir_egglog::sort::SetKind",
+        ContainerKind::MultiSet => "::tir_egglog::sort::MultiSetKind",
+        ContainerKind::Map => "::tir_egglog::sort::MapKind",
+        ContainerKind::Pair => "::tir_egglog::sort::PairKind",
+    }
+}
+
+fn container_ids_expr(kind: ContainerKind, args: &[MlCodec]) -> String {
+    match kind {
+        ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
+            let h = args[0].holds_eq();
+            format!("[{h}, {h}]")
+        }
+        ContainerKind::Map | ContainerKind::Pair => {
+            format!("[{}, {}]", args[0].holds_eq(), args[1].holds_eq())
+        }
+    }
+}
+
 fn codec_rust_ty(c: &MlCodec) -> String {
     match c {
         MlCodec::Int => "i64".to_owned(),
         MlCodec::Bool => "bool".to_owned(),
         MlCodec::Str => "String".to_owned(),
+        MlCodec::Unit => "()".to_owned(),
         MlCodec::BigInt => "::tir_egglog::sort::BigInt".to_owned(),
-        MlCodec::OpId => "OperationId".to_owned(),
-        MlCodec::ValueId => "ValueId".to_owned(),
-        MlCodec::ValueRef => "ValueRef<()>".to_owned(),
-        MlCodec::Kind => "OperationKind".to_owned(),
+        MlCodec::NativeId => "::tir_egglog::NativeIdentity".to_owned(),
+        MlCodec::NewtypeInt { rust_name, .. } | MlCodec::NewtypeNative { rust_name } => {
+            rust_name.clone()
+        }
         MlCodec::Enum { rust_name, .. } => rust_name.clone(),
+        MlCodec::Container { kind, args, .. } => match kind {
+            ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
+                format!("Vec<{}>", codec_rust_ty(&args[0]))
+            }
+            ContainerKind::Map => {
+                format!(
+                    "Vec<({}, {})>",
+                    codec_rust_ty(&args[0]),
+                    codec_rust_ty(&args[1])
+                )
+            }
+            ContainerKind::Pair => {
+                format!("({}, {})", codec_rust_ty(&args[0]), codec_rust_ty(&args[1]))
+            }
+        },
     }
 }
 
 fn codec_class_ty(c: &MlCodec) -> String {
     match c {
         MlCodec::Enum { rust_name, .. } => format!("Class<{rust_name}>"),
+        MlCodec::Container { kind, args, .. } => match kind {
+            ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
+                format!("Vec<{}>", codec_class_ty(&args[0]))
+            }
+            ContainerKind::Map => {
+                format!(
+                    "Vec<({}, {})>",
+                    codec_class_ty(&args[0]),
+                    codec_class_ty(&args[1])
+                )
+            }
+            ContainerKind::Pair => format!(
+                "({}, {})",
+                codec_class_ty(&args[0]),
+                codec_class_ty(&args[1])
+            ),
+        },
         other => codec_rust_ty(other),
     }
 }
@@ -80,66 +140,186 @@ fn codec_class_ty(c: &MlCodec) -> String {
 fn codec_field_ty(c: &MlCodec) -> String {
     match c {
         MlCodec::Enum { rust_name, .. } => format!("Box<{rust_name}>"),
+        MlCodec::Container {
+            kind: ContainerKind::Pair,
+            args,
+            ..
+        } => format!(
+            "({}, {})",
+            codec_field_ty(&args[0]),
+            codec_field_ty(&args[1])
+        ),
+        other => codec_rust_ty(other),
+    }
+}
+
+fn codec_prim_ty(c: &MlCodec) -> String {
+    match c {
+        MlCodec::Enum { .. } => "::tir_egglog::Value".to_owned(),
+        MlCodec::Container { kind, args, .. } => match kind {
+            ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
+                format!("Vec<{}>", codec_prim_ty(&args[0]))
+            }
+            ContainerKind::Map => format!(
+                "Vec<({}, {})>",
+                codec_prim_ty(&args[0]),
+                codec_prim_ty(&args[1])
+            ),
+            ContainerKind::Pair => {
+                format!("({}, {})", codec_prim_ty(&args[0]), codec_prim_ty(&args[1]))
+            }
+        },
         other => codec_rust_ty(other),
     }
 }
 
 fn codec_encode(c: &MlCodec, db: &str, expr: &str) -> String {
     match c {
-        MlCodec::Int => format!("{db}.base({expr})"),
-        MlCodec::Bool => format!("{db}.base({expr})"),
-        MlCodec::Str => format!("{db}.base({expr})"),
-        MlCodec::BigInt => format!("{db}.base({expr})"),
-        MlCodec::OpId | MlCodec::ValueId | MlCodec::ValueRef => {
+        MlCodec::Int | MlCodec::Bool | MlCodec::Str | MlCodec::Unit | MlCodec::BigInt => {
+            format!("{db}.base({expr})")
+        }
+        MlCodec::NativeId => format!("{db}.base({expr})"),
+        MlCodec::NewtypeInt { wide: true, .. } => format!("{db}.base(({expr}).raw())"),
+        MlCodec::NewtypeInt { wide: false, .. } => {
             format!("{db}.base(i64::from(({expr}).raw()))")
         }
-        MlCodec::Kind => format!("{db}.base(({expr}).declaration())"),
+        MlCodec::NewtypeNative { .. } => format!("{db}.base(({expr}).declaration())"),
         MlCodec::Enum { .. } => format!("({expr}).value_for({db}.id())?"),
+        MlCodec::Container { kind, args, .. } => {
+            let kpath = container_kind_path(*kind);
+            let ids = container_ids_expr(*kind, args);
+            match kind {
+                ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
+                    let elem = codec_encode(&args[0], db, "__item");
+                    format!(
+                        "{{ let mut __data = Vec::new(); for __item in {expr} {{ __data.push({elem}); }} {db}.container(::tir_egglog::sort::Container::<{kpath}>::new(__data, {ids})) }}"
+                    )
+                }
+                ContainerKind::Map => {
+                    let ek = codec_encode(&args[0], db, "__k");
+                    let ev = codec_encode(&args[1], db, "__v");
+                    format!(
+                        "{{ let mut __data = Vec::new(); for (__k, __v) in {expr} {{ __data.push({ek}); __data.push({ev}); }} {db}.container(::tir_egglog::sort::Container::<{kpath}>::new(__data, {ids})) }}"
+                    )
+                }
+                ContainerKind::Pair => {
+                    let ea = codec_encode(&args[0], db, "__a");
+                    let eb = codec_encode(&args[1], db, "__b");
+                    format!(
+                        "{{ let (__a, __b) = {expr}; let __data = vec![{ea}, {eb}]; {db}.container(::tir_egglog::sort::Container::<{kpath}>::new(__data, {ids})) }}"
+                    )
+                }
+            }
+        }
     }
 }
 
 fn codec_encode_prim(c: &MlCodec, p: &str, expr: &str) -> String {
     match c {
-        MlCodec::Int | MlCodec::Bool | MlCodec::Str | MlCodec::BigInt => {
+        MlCodec::Int
+        | MlCodec::Bool
+        | MlCodec::Str
+        | MlCodec::Unit
+        | MlCodec::BigInt
+        | MlCodec::NativeId => {
             format!("{p}.base({expr})")
         }
-        MlCodec::OpId | MlCodec::ValueId | MlCodec::ValueRef => {
-            format!("{p}.base(i64::from(({expr}).raw()))")
+        MlCodec::NewtypeInt { wide: true, .. } => format!("{p}.base(({expr}).raw())"),
+        MlCodec::NewtypeInt { wide: false, .. } => format!("{p}.base(i64::from(({expr}).raw()))"),
+        MlCodec::NewtypeNative { .. } => format!("{p}.base(({expr}).declaration())"),
+        MlCodec::Enum { .. } => expr.to_owned(),
+        MlCodec::Container { kind, args, .. } => {
+            let kpath = container_kind_path(*kind);
+            let ids = container_ids_expr(*kind, args);
+            match kind {
+                ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
+                    let elem = codec_encode_prim(&args[0], p, "__item");
+                    format!(
+                        "{{ let mut __data = Vec::new(); for __item in {expr} {{ __data.push({elem}); }} {p}.container(::tir_egglog::sort::Container::<{kpath}>::new(__data, {ids})) }}"
+                    )
+                }
+                ContainerKind::Map => {
+                    let ek = codec_encode_prim(&args[0], p, "__k");
+                    let ev = codec_encode_prim(&args[1], p, "__v");
+                    format!(
+                        "{{ let mut __data = Vec::new(); for (__k, __v) in {expr} {{ __data.push({ek}); __data.push({ev}); }} {p}.container(::tir_egglog::sort::Container::<{kpath}>::new(__data, {ids})) }}"
+                    )
+                }
+                ContainerKind::Pair => {
+                    let ea = codec_encode_prim(&args[0], p, "__a");
+                    let eb = codec_encode_prim(&args[1], p, "__b");
+                    format!(
+                        "{{ let (__a, __b) = {expr}; let __data = vec![{ea}, {eb}]; {p}.container(::tir_egglog::sort::Container::<{kpath}>::new(__data, {ids})) }}"
+                    )
+                }
+            }
         }
-        MlCodec::Kind => format!("{p}.base(({expr}).declaration())"),
-        MlCodec::Enum { .. } => format!("({expr}).value"),
     }
 }
 
 fn codec_decode_val(c: &MlCodec, db: &str, val: &str, prim: bool) -> String {
-    let v = if prim {
-        format!("*{val}")
-    } else {
-        val.to_owned()
-    };
     let try_sfx = if prim { ".ok()?" } else { "?" };
     match c {
-        MlCodec::Int => format!("{db}.base_value::<i64>({v})"),
-        MlCodec::Bool => format!("{db}.base_value::<bool>({v})"),
-        MlCodec::Str => format!("{db}.base_value::<String>({v})"),
-        MlCodec::BigInt => format!("{db}.base_value::<::tir_egglog::sort::BigInt>({v})"),
-        MlCodec::OpId => {
-            format!("OperationId::from_raw(u32::try_from({db}.base_value::<i64>({v})){try_sfx})")
+        MlCodec::Int => format!("{db}.base_value::<i64>({val})"),
+        MlCodec::Bool => format!("{db}.base_value::<bool>({val})"),
+        MlCodec::Str => format!("{db}.base_value::<String>({val})"),
+        MlCodec::Unit => "()".to_owned(),
+        MlCodec::BigInt => format!("{db}.base_value::<::tir_egglog::sort::BigInt>({val})"),
+        MlCodec::NativeId => format!("{db}.base_value::<::tir_egglog::NativeIdentity>({val})"),
+        MlCodec::NewtypeInt {
+            rust_name,
+            wide: true,
+            ..
+        } => format!("{rust_name}::from_raw({db}.base_value::<i64>({val}))"),
+        MlCodec::NewtypeInt {
+            rust_name,
+            wide: false,
+            ..
+        } => {
+            format!("{rust_name}::from_raw(u32::try_from({db}.base_value::<i64>({val})){try_sfx})")
         }
-        MlCodec::ValueId => {
-            format!("ValueId::from_raw(u32::try_from({db}.base_value::<i64>({v})){try_sfx})")
+        MlCodec::NewtypeNative { rust_name } if prim => {
+            format!("{rust_name}::from({db}.base_value::<::tir_egglog::NativeIdentity>({val}))")
         }
-        MlCodec::ValueRef => {
-            format!("ValueRef::from_raw(u32::try_from({db}.base_value::<i64>({v})){try_sfx})")
-        }
-        MlCodec::Kind if prim => {
-            format!("OperationKind::from({db}.base_value::<::tir_egglog::NativeIdentity>({v}))")
-        }
-        MlCodec::Kind => format!(
-            "OperationKind::decode({db}, {db}.base_value::<::tir_egglog::NativeIdentity>({v}))?"
+        MlCodec::NewtypeNative { rust_name } => format!(
+            "{rust_name}::decode({db}, {db}.base_value::<::tir_egglog::NativeIdentity>({val}))?"
         ),
-        MlCodec::Enum { .. } if prim => unreachable!("enum not supported in extern prim"),
-        MlCodec::Enum { .. } => format!("Class::new({db}, {v})"),
+        MlCodec::Enum { .. } if prim => format!("{db}.find({val})"),
+        MlCodec::Enum { .. } => format!("Class::new({db}, {val})"),
+        MlCodec::Container { kind, args, .. } => {
+            let kpath = container_kind_path(*kind);
+            let lookup = if prim {
+                format!(
+                    "{db}.container_value::<::tir_egglog::sort::Container<{kpath}>>({db}.find({val}))?"
+                )
+            } else {
+                format!(
+                    "{db}.container_value::<::tir_egglog::sort::Container<{kpath}>>({db}.find({val})).ok_or_else(|| ::tir_egglog::Error::Unsupported(\"missing container value\".into()))?"
+                )
+            };
+            match kind {
+                ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
+                    let de = codec_decode_val(&args[0], db, "__v", prim);
+                    format!(
+                        "{{ let __c = {lookup}; let mut __out = Vec::with_capacity(__c.data.len()); for &__v in &__c.data {{ __out.push({de}); }} __out }}"
+                    )
+                }
+                ContainerKind::Map => {
+                    let dk = codec_decode_val(&args[0], db, "__k", prim);
+                    let dv = codec_decode_val(&args[1], db, "__v", prim);
+                    format!(
+                        "{{ let __c = {lookup}; let mut __out = Vec::with_capacity(__c.data.len() / 2); for __kv in __c.data.chunks_exact(2) {{ let __k = __kv[0]; let __v = __kv[1]; __out.push(({dk}, {dv})); }} __out }}"
+                    )
+                }
+                ContainerKind::Pair => {
+                    let da = codec_decode_val(&args[0], db, "__a", prim);
+                    let db_e = codec_decode_val(&args[1], db, "__b", prim);
+                    format!(
+                        "{{ let __c = {lookup}; let __a = __c.data[0]; let __b = __c.data[1]; ({da}, {db_e}) }}"
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -164,11 +344,39 @@ fn codec_decode_cell(c: &MlCodec, db: &str, val: &str, captured: Option<&str>) -
                 )
             }
         }
+        MlCodec::Container { kind, args, .. } if c.holds_eq() => {
+            let kpath = container_kind_path(*kind);
+            let lookup = format!(
+                "{db}.container_value::<::tir_egglog::sort::Container<{kpath}>>({val}).ok_or_else(|| ::tir_egglog::Error::Unsupported(\"missing container value\".into()))?"
+            );
+            match kind {
+                ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
+                    let de = codec_decode_cell(&args[0], db, "__v", captured);
+                    format!(
+                        "{{ let __c = {lookup}; let mut __out = Vec::with_capacity(__c.data.len()); for &__v in &__c.data {{ __out.push({de}); }} __out }}"
+                    )
+                }
+                ContainerKind::Map => {
+                    let dk = codec_decode_cell(&args[0], db, "__k", captured);
+                    let dv = codec_decode_cell(&args[1], db, "__v", captured);
+                    format!(
+                        "{{ let __c = {lookup}; let mut __out = Vec::with_capacity(__c.data.len() / 2); for __kv in __c.data.chunks_exact(2) {{ let __k = __kv[0]; let __v = __kv[1]; __out.push(({dk}, {dv})); }} __out }}"
+                    )
+                }
+                ContainerKind::Pair => {
+                    let da = codec_decode_cell(&args[0], db, "__a", captured);
+                    let db_e = codec_decode_cell(&args[1], db, "__b", captured);
+                    format!(
+                        "{{ let __c = {lookup}; let __a = __c.data[0]; let __b = __c.data[1]; ({da}, {db_e}) }}"
+                    )
+                }
+            }
+        }
         other => codec_decode_base(other, db, val),
     }
 }
 
-fn codec_decode_term(c: &MlCodec, arg: &str) -> String {
+fn codec_decode_term(c: &MlCodec, arg: &str, box_enum: bool) -> String {
     match c {
         MlCodec::Int => format!(
             "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => *v, _ => return Err(invalid()) }}"
@@ -179,24 +387,71 @@ fn codec_decode_term(c: &MlCodec, arg: &str) -> String {
         MlCodec::Str => format!(
             "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::String(v)) => v.clone(), _ => return Err(invalid()) }}"
         ),
+        MlCodec::Unit => "()".to_owned(),
         MlCodec::BigInt => format!(
             "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if (tag == \"from-string\" || tag == \"from_string\") && xs.len() == 1 => match terms.get(xs[0]) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::String(s)) => s.parse::<::tir_egglog::sort::BigInt>().map_err(|_| invalid())?, _ => return Err(invalid()) }}, ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => ::tir_egglog::sort::BigInt::new(*v), _ => return Err(invalid()) }}"
         ),
-        MlCodec::OpId => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => OperationId::from_raw(u32::try_from(*v)?), _ => return Err(invalid()) }}"
+        MlCodec::NativeId => format!(
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Native(v)) => *v, _ => return Err(invalid()) }}"
         ),
-        MlCodec::ValueId => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => ValueId::from_raw(u32::try_from(*v)?), _ => return Err(invalid()) }}"
+        MlCodec::NewtypeInt {
+            rust_name,
+            wide: true,
+            ..
+        } => format!(
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => {rust_name}::from_raw(*v), _ => return Err(invalid()) }}"
         ),
-        MlCodec::ValueRef => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => ValueRef::from_raw(u32::try_from(*v)?), _ => return Err(invalid()) }}"
+        MlCodec::NewtypeInt {
+            rust_name,
+            wide: false,
+            ..
+        } => format!(
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => {rust_name}::from_raw(u32::try_from(*v)?), _ => return Err(invalid()) }}"
         ),
-        MlCodec::Kind => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Native(v)) => OperationKind::decode(_db, *v)?, _ => return Err(invalid()) }}"
+        MlCodec::NewtypeNative { rust_name } => format!(
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Native(v)) => {rust_name}::decode(_db, *v)?, _ => return Err(invalid()) }}"
         ),
         MlCodec::Enum { rust_name, .. } => {
-            format!("Box::new({rust_name}::decode(_db, terms, *{arg})?)")
+            if box_enum {
+                format!("Box::new({rust_name}::decode(_db, terms, *{arg})?)")
+            } else {
+                format!("{rust_name}::decode(_db, terms, *{arg})?")
+            }
         }
+        MlCodec::Container { kind, args, .. } => match kind {
+            ContainerKind::Vec => {
+                let de = codec_decode_term(&args[0], "__el", false);
+                format!(
+                    "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if tag == \"vec-empty\" && xs.is_empty() => Vec::new(), ::tir_egglog::Term::App(tag, xs) if tag == \"vec-of\" => {{ let mut __out = Vec::with_capacity(xs.len()); for __el in xs {{ __out.push({de}); }} __out }}, _ => return Err(invalid()) }}"
+                )
+            }
+            ContainerKind::Set => {
+                let de = codec_decode_term(&args[0], "__el", false);
+                format!(
+                    "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if tag == \"set-empty\" && xs.is_empty() => Vec::new(), ::tir_egglog::Term::App(tag, xs) if tag == \"set-of\" => {{ let mut __out = Vec::with_capacity(xs.len()); for __el in xs {{ __out.push({de}); }} __out }}, _ => return Err(invalid()) }}"
+                )
+            }
+            ContainerKind::MultiSet => {
+                let de = codec_decode_term(&args[0], "__el", false);
+                format!(
+                    "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if tag == \"multiset-of\" => {{ let mut __out = Vec::with_capacity(xs.len()); for __el in xs {{ __out.push({de}); }} __out }}, _ => return Err(invalid()) }}"
+                )
+            }
+            ContainerKind::Map => {
+                let dk = codec_decode_term(&args[0], "__k", false);
+                let dv = codec_decode_term(&args[1], "__v", false);
+                format!(
+                    "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if tag == \"map-empty\" && xs.is_empty() => Vec::new(), ::tir_egglog::Term::App(tag, xs) if tag == \"map-of\" && xs.len() % 2 == 0 => {{ let mut __out = Vec::with_capacity(xs.len() / 2); for __kv in xs.chunks_exact(2) {{ let __k = &__kv[0]; let __v = &__kv[1]; __out.push(({dk}, {dv})); }} __out }}, _ => return Err(invalid()) }}"
+                )
+            }
+            ContainerKind::Pair => {
+                let da = codec_decode_term(&args[0], "__a", box_enum);
+                let db_e = codec_decode_term(&args[1], "__b", box_enum);
+                format!(
+                    "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if tag == \"pair\" && xs.len() == 2 => {{ let __a = &xs[0]; let __b = &xs[1]; ({da}, {db_e}) }}, _ => return Err(invalid()) }}"
+                )
+            }
+        },
     }
 }
 
@@ -216,78 +471,155 @@ pub(crate) fn emit_schedule_expr(sched: &IrSchedule, out: &mut String) {
     crate::emit_rust::emit_schedule_with(sched, &SYN, out);
 }
 
-fn emit_prelude(out: &mut String) {
+fn collect_bundle_newtypes(
+    b: &MlProgramBundle,
+    ints: &mut BTreeMap<String, bool>,
+    natives: &mut BTreeSet<String>,
+) {
+    for en in &b.enums {
+        for v in &en.variants {
+            for fc in &v.fields {
+                fc.collect_newtypes(ints, natives);
+            }
+        }
+    }
+    for tbl in &b.tables {
+        for col in &tbl.cols {
+            col.codec.collect_newtypes(ints, natives);
+        }
+    }
+    for ext in &b.externs {
+        for (c, _) in &ext.inputs {
+            c.collect_newtypes(ints, natives);
+        }
+        ext.output.0.collect_newtypes(ints, natives);
+    }
+    for memo in &b.memos {
+        for (_, c) in &memo.params {
+            c.collect_newtypes(ints, natives);
+        }
+        match &memo.body {
+            MlMemoBody::Tables { outputs } => {
+                for (_, _, cs) in outputs {
+                    for c in cs {
+                        c.collect_newtypes(ints, natives);
+                    }
+                }
+            }
+            MlMemoBody::Query {
+                tables,
+                query_params,
+                ..
+            } => {
+                for (_, _, cs) in tables {
+                    for c in cs {
+                        c.collect_newtypes(ints, natives);
+                    }
+                }
+                for (_, c) in query_params {
+                    c.collect_newtypes(ints, natives);
+                }
+            }
+            MlMemoBody::Value { ret_ty, .. } => {
+                fn visit_val_ty(
+                    ty: &MlValueTy,
+                    ints: &mut BTreeMap<String, bool>,
+                    natives: &mut BTreeSet<String>,
+                ) {
+                    match ty {
+                        MlValueTy::Unit => {}
+                        MlValueTy::Scalar(c) => c.collect_newtypes(ints, natives),
+                        MlValueTy::Tuple(ts) => {
+                            for t in ts {
+                                visit_val_ty(t, ints, natives);
+                            }
+                        }
+                    }
+                }
+                visit_val_ty(ret_ty, ints, natives);
+            }
+        }
+    }
+}
+
+fn emit_prelude(b: &MlProgramBundle, out: &mut String) {
+    out.push_str("type DecodeResult<T> = Result<T, Box<dyn std::error::Error>>;\n\n");
+    let mut ints = BTreeMap::new();
+    let mut natives = BTreeSet::new();
+    collect_bundle_newtypes(b, &mut ints, &mut natives);
+    for (name, wide) in ints {
+        let raw_ty = if wide { "i64" } else { "u32" };
+        let _ = writeln!(
+            out,
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n\
+             pub struct {name}({raw_ty});\n\
+             impl {name} {{\n\
+             \x20   pub const fn from_raw(raw: {raw_ty}) -> Self {{ Self(raw) }}\n\
+             \x20   pub const fn raw(self) -> {raw_ty} {{ self.0 }}\n\
+             }}\n"
+        );
+    }
+    for name in natives {
+        let _ = writeln!(
+            out,
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n\
+             pub struct {name}(::tir_egglog::NativeIdentity);\n\
+             impl From<::tir_egglog::NativeIdentity> for {name} {{\n\
+             \x20   fn from(declaration: ::tir_egglog::NativeIdentity) -> Self {{ Self(declaration) }}\n\
+             }}\n\
+             impl {name} {{\n\
+             \x20   fn decode(_: &::tir_egglog::Database, identity: ::tir_egglog::NativeIdentity) -> DecodeResult<Self> {{\n\
+             \x20       Ok(Self(identity))\n\
+             \x20   }}\n\
+             \x20   pub fn declaration(&self) -> ::tir_egglog::NativeIdentity {{ self.0 }}\n\
+             \x20   pub fn as_str(&self) -> &str {{ self.0.as_str() }}\n\
+             }}\n"
+        );
+    }
     out.push_str(
-        "type DecodeResult<T> = Result<T, Box<dyn std::error::Error>>;\n\n\
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n\
-pub struct OperationId(u32);\n\
-impl OperationId {\n\
-    pub const fn from_raw(raw: u32) -> Self { Self(raw) }\n\
-    pub const fn raw(self) -> u32 { self.0 }\n\
-}\n\n\
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n\
-pub struct ValueId(u32);\n\
-impl ValueId {\n\
-    pub const fn from_raw(raw: u32) -> Self { Self(raw) }\n\
-    pub const fn raw(self) -> u32 { self.0 }\n\
-}\n\n\
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n\
-pub struct ValueRef<T>(u32, std::marker::PhantomData<fn(T) -> T>);\n\
-impl<T> ValueRef<T> {\n\
-    pub fn from_raw(raw: u32) -> Self { Self(raw, std::marker::PhantomData) }\n\
-    pub fn raw(self) -> u32 { self.0 }\n\
-}\n\n\
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n\
-pub struct OperationKind(::tir_egglog::NativeIdentity);\n\
-impl From<::tir_egglog::NativeIdentity> for OperationKind {\n\
-    fn from(declaration: ::tir_egglog::NativeIdentity) -> Self { Self(declaration) }\n\
-}\n\
-impl OperationKind {\n\
-    fn decode(_: &::tir_egglog::Database, identity: ::tir_egglog::NativeIdentity) -> DecodeResult<Self> {\n\
-        Ok(Self(identity))\n\
-    }\n\
-    pub fn declaration(&self) -> ::tir_egglog::NativeIdentity { self.0 }\n\
-    pub fn as_str(&self) -> &str { self.0.as_str() }\n\
-}\n\n\
-pub struct Class<T> {\n\
-    value: ::tir_egglog::Value,\n\
-    database: ::tir_egglog::DatabaseId,\n\
-    sort: std::marker::PhantomData<fn(T) -> T>,\n\
-}\n\
-impl<T> Clone for Class<T> {\n\
-    fn clone(&self) -> Self { *self }\n\
-}\n\
-impl<T> Copy for Class<T> {}\n\
-impl<T> PartialEq for Class<T> {\n\
-    fn eq(&self, other: &Self) -> bool { self.value == other.value && self.database == other.database }\n\
-}\n\
-impl<T> Eq for Class<T> {}\n\
-impl<T> PartialOrd for Class<T> {\n\
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }\n\
-}\n\
-impl<T> Ord for Class<T> {\n\
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.value.cmp(&other.value).then(self.database.cmp(&other.database)) }\n\
-}\n\
-impl<T> std::hash::Hash for Class<T> {\n\
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.value.hash(state); }\n\
-}\n\
-impl<T> std::fmt::Debug for Class<T> {\n\
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, \"Class({:?})\", self.value) }\n\
-}\n\
-impl<T> Class<T> {\n\
-    fn new(db: &::tir_egglog::Database, value: ::tir_egglog::Value) -> Self {\n\
-        Self { value, database: db.id(), sort: std::marker::PhantomData }\n\
-    }\n\
-    fn value_for(self, database: ::tir_egglog::DatabaseId) -> Result<::tir_egglog::Value, ::tir_egglog::Error> {\n\
-        if self.database == database { Ok(self.value) } else { Err(::tir_egglog::Error::Unsupported(\"class belongs to a different database\".into())) }\n\
-    }\n\
-}\n\n\
-pub struct Index<K, R> {\n\
-    index: ::tir_egglog::IndexId,\n\
-    database: ::tir_egglog::DatabaseId,\n\
-    key: fn(&::tir_egglog::Database, K) -> Result<::tir_egglog::Value, ::tir_egglog::Error>,\n\
-    decode: fn(&::tir_egglog::Database, ::tir_egglog::Row<'_>) -> DecodeResult<R>,\n\
-}\n\n",
+        "pub struct Class<T> {\n\
+         \x20   value: ::tir_egglog::Value,\n\
+         \x20   database: ::tir_egglog::DatabaseId,\n\
+         \x20   sort: std::marker::PhantomData<fn(T) -> T>,\n\
+         }\n\
+         impl<T> Clone for Class<T> {\n\
+         \x20   fn clone(&self) -> Self { *self }\n\
+         }\n\
+         impl<T> Copy for Class<T> {}\n\
+         impl<T> PartialEq for Class<T> {\n\
+         \x20   fn eq(&self, other: &Self) -> bool { self.value == other.value && self.database == other.database }\n\
+         }\n\
+         impl<T> Eq for Class<T> {}\n\
+         impl<T> PartialOrd for Class<T> {\n\
+         \x20   fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }\n\
+         }\n\
+         impl<T> Ord for Class<T> {\n\
+         \x20   fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.value.cmp(&other.value).then(self.database.cmp(&other.database)) }\n\
+         }\n\
+         impl<T> std::hash::Hash for Class<T> {\n\
+         \x20   fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.value.hash(state); }\n\
+         }\n\
+         impl<T> std::fmt::Debug for Class<T> {\n\
+         \x20   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, \"Class({:?})\", self.value) }\n\
+         }\n\
+         impl<T> Class<T> {\n\
+         \x20   fn new(db: &::tir_egglog::Database, value: ::tir_egglog::Value) -> Self {\n\
+         \x20       Self { value, database: db.id(), sort: std::marker::PhantomData }\n\
+         \x20   }\n\
+         \x20   pub fn from_value(db: &::tir_egglog::Database, value: ::tir_egglog::Value) -> Self {\n\
+         \x20       Self::new(db, value)\n\
+         \x20   }\n\
+         \x20   pub fn value(self) -> ::tir_egglog::Value { self.value }\n\
+         \x20   fn value_for(self, database: ::tir_egglog::DatabaseId) -> Result<::tir_egglog::Value, ::tir_egglog::Error> {\n\
+         \x20       if self.database == database { Ok(self.value) } else { Err(::tir_egglog::Error::Unsupported(\"class belongs to a different database\".into())) }\n\
+         \x20   }\n\
+         }\n\n\
+         pub struct Index<K, R> {\n\
+         \x20   index: ::tir_egglog::IndexId,\n\
+         \x20   database: ::tir_egglog::DatabaseId,\n\
+         \x20   key: fn(&::tir_egglog::Database, K) -> Result<::tir_egglog::Value, ::tir_egglog::Error>,\n\
+         \x20   decode: fn(&::tir_egglog::Database, ::tir_egglog::Row<'_>) -> DecodeResult<R>,\n\
+         }\n\n",
     );
 }
 
@@ -346,7 +678,7 @@ fn emit_eq_enum(en: &MlEqEnum, out: &mut String) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(&codec_decode_term(fc, &format!("arg_{i}")));
+                out.push_str(&codec_decode_term(fc, &format!("arg_{i}"), true));
             }
             out.push_str(")),\n");
         }
@@ -354,15 +686,29 @@ fn emit_eq_enum(en: &MlEqEnum, out: &mut String) {
     out.push_str("                _ => Err(invalid()),\n            },\n            _ => Err(invalid()),\n        }\n    }\n}\n\n");
 }
 
+fn emit_enum_table_getters(en: &MlEqEnum, out: &mut String) {
+    let snake_en = to_snake(&en.rust_name);
+    for v in &en.variants {
+        let short = format!("{snake_en}_{}", to_snake(&v.name));
+        let _ = writeln!(
+            out,
+            "pub fn table_{short}(db: &::tir_egglog::Database) -> Result<::tir_egglog::TableId, ::tir_egglog::Error> {{ db.table({:?}) }}",
+            v.egg_ctor
+        );
+    }
+}
+
 fn emit_enum_program_methods(en: &MlEqEnum, out: &mut String) {
     let ename = &en.rust_name;
     let snake_en = to_snake(ename);
     for v in &en.variants {
         let short = format!("{snake_en}_{}", to_snake(&v.name));
+        let entry = format!("entry_{short}");
         let lookup = format!("lookup_{short}");
         let rows = format!("rows_{short}");
         let by_res = format!("index_{short}_by_result");
         let res_col = v.fields.len();
+        let needs_mut = v.fields.iter().any(MlCodec::has_container);
 
         let mut field_tys = String::new();
         let mut params = String::new();
@@ -401,10 +747,27 @@ fn emit_enum_program_methods(en: &MlEqEnum, out: &mut String) {
         );
         let _ = writeln!(
             out,
-            "    pub fn {lookup}(&self, {params}) -> Result<Option<Class<{ename}>>, ::tir_egglog::Error> {{\n\
-             \x20       let db = &*self.db;\n\
+            "    pub fn {entry}(&mut self, {params}) -> Result<Class<{ename}>, ::tir_egglog::Error> {{\n\
+             \x20       let db = &mut *self.db;\n\
              \x20       let table = db.table({:?})?;\n\
-             \x20       Ok(db.lookup(table, &[{enc_args}]).map(|value| Class::new(db, value)))\n\
+             \x20       let key = [{enc_args}];\n\
+             \x20       let value = db.entry(table, &key).ok_or_else(|| ::tir_egglog::Error::Unsupported(\"constructor entry failed\".into()))?;\n\
+             \x20       Ok(Class::new(db, value))\n\
+             \x20   }}",
+            v.egg_ctor
+        );
+        let (lookup_self, lookup_db) = if needs_mut {
+            ("&mut self", "&mut *self.db")
+        } else {
+            ("&self", "&*self.db")
+        };
+        let _ = writeln!(
+            out,
+            "    pub fn {lookup}({lookup_self}, {params}) -> Result<Option<Class<{ename}>>, ::tir_egglog::Error> {{\n\
+             \x20       let db = {lookup_db};\n\
+             \x20       let table = db.table({:?})?;\n\
+             \x20       let key = [{enc_args}];\n\
+             \x20       Ok(db.lookup(table, &key).map(|value| Class::new(db, value)))\n\
              \x20   }}",
             v.egg_ctor
         );
@@ -421,18 +784,11 @@ fn emit_enum_program_methods(en: &MlEqEnum, out: &mut String) {
 }
 
 fn emit_extern_binder(ext: &MlExtern, out: &mut String) {
-    if ext
-        .inputs
-        .iter()
-        .chain(std::iter::once(&ext.output))
-        .any(|(c, _)| matches!(c, MlCodec::Enum { .. }))
-    {
-        return;
-    }
     let fn_name = format!("bind_{}", ext.rust_name);
     let mut in_tys = String::new();
     let mut in_sorts = String::new();
     let mut arg_pats = String::new();
+    let mut arg_derefs = String::new();
     let mut dec_args = String::new();
     for (i, (c, s)) in ext.inputs.iter().enumerate() {
         if i > 0 {
@@ -441,12 +797,13 @@ fn emit_extern_binder(ext: &MlExtern, out: &mut String) {
             arg_pats.push_str(", ");
             dec_args.push_str(", ");
         }
-        in_tys.push_str(&codec_rust_ty(c));
+        in_tys.push_str(&codec_prim_ty(c));
         let _ = write!(in_sorts, "db.sort({s:?})?");
         let _ = write!(arg_pats, "arg_{i}");
+        let _ = write!(arg_derefs, "let arg_{i} = *arg_{i}; ");
         dec_args.push_str(&codec_decode_prim(c, "p", &format!("arg_{i}")));
     }
-    let out_ty = codec_rust_ty(&ext.output.0);
+    let out_ty = codec_prim_ty(&ext.output.0);
     let out_sort = &ext.output.1;
     let enc_out = codec_encode_prim(&ext.output.0, "p", "output");
     let _ = writeln!(
@@ -459,6 +816,7 @@ fn emit_extern_binder(ext: &MlExtern, out: &mut String) {
          \x20   let signature = ::tir_egglog::Signature {{ inputs: vec![{in_sorts}], output: db.sort({out_sort:?})? }};\n\
          \x20   db.add_primitive({:?}, signature, move |p, values| {{\n\
          \x20       let [{arg_pats}] = values else {{ return None; }};\n\
+         \x20       {arg_derefs}\n\
          \x20       let output = implementation(p, {dec_args})?;\n\
          \x20       Some({enc_out})\n\
          \x20   }});\n\
@@ -498,10 +856,7 @@ fn emit_table_aliases_and_methods(
     let pascal = pascal_from_snake(tname);
     let row_ty = format!("{pascal}Row");
     let class_row_ty = format!("{pascal}ClassRow");
-    let has_enum = tbl
-        .cols
-        .iter()
-        .any(|c| matches!(c.codec, MlCodec::Enum { .. }));
+    let has_enum = tbl.cols.iter().any(|c| c.codec.holds_eq());
     let mut row_cols = String::new();
     let mut class_cols = String::new();
     for c in &tbl.cols {
@@ -551,9 +906,11 @@ fn emit_table_aliases_and_methods(
         );
     }
 
-    // Indexes for every named column
+    // Indexes for every named non-container column
     for (ci, c) in tbl.cols.iter().enumerate() {
-        if let Some(cname) = &c.name {
+        if let Some(cname) = &c.name
+            && !c.codec.has_container()
+        {
             let imethod = format!("index_{tname}_by_{}", to_snake(cname));
             let kty = codec_class_ty(&c.codec);
             let kenc = match &c.codec {
@@ -836,7 +1193,10 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String) {
     let res_struct = format!("{pascal}Result");
     let sched_fn = format!("frame_schedule_{fname}");
     let memo_key = format!("@cdsl:memo:{fname}");
-    let scoped_root = matches!(memo.params.first(), Some((_, MlCodec::OpId)));
+    let scoped_root = matches!(
+        memo.params.first(),
+        Some((_, MlCodec::NewtypeInt { scoped: true, .. }))
+    );
 
     // Schedule helper
     let _ = write!(out, "fn {sched_fn}() -> ::tir_egglog::Schedule {{ ");
@@ -889,7 +1249,7 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String) {
                         out,
                         "    pub fn table_{fi}(&self) -> &::tir_egglog::LocalTable {{ &self.{fi} }}"
                     );
-                    let has_enum = codecs.iter().any(|c| matches!(c, MlCodec::Enum { .. }));
+                    let has_enum = codecs.iter().any(MlCodec::holds_eq);
                     let ext_decl = if has_enum {
                         "let extractor = std::cell::OnceCell::new(); "
                     } else {
@@ -1218,13 +1578,227 @@ pub fn emit_program_module(
     emit_bundle(sig, bundle, catalog_only)
 }
 
+fn lookup_rust_tag(sig: &Signature, qname: Sym) -> Option<&str> {
+    match sig.extracts.get(&(ExtractTarget::Rust, qname)) {
+        Some(ExtractSpec::Const(s))
+        | Some(ExtractSpec::Inductive(s, _))
+        | Some(ExtractSpec::Tag(s, _)) => Some(s.as_str()),
+        None => None,
+    }
+}
+
+fn eqsat_expr_uses_extract(sig: &Signature, e: &MlExpr) -> bool {
+    match e {
+        MlExpr::Global(g) => lookup_rust_tag(sig, *g) == Some("@eqsat_extract"),
+        MlExpr::Lam(_, b) | MlExpr::Fix(_, b) | MlExpr::Proj(b, _) => {
+            eqsat_expr_uses_extract(sig, b)
+        }
+        MlExpr::App(f, a) | MlExpr::Let(_, f, a) => {
+            eqsat_expr_uses_extract(sig, f) || eqsat_expr_uses_extract(sig, a)
+        }
+        MlExpr::Ctor(_, _, xs) | MlExpr::Prim(_, xs) => {
+            xs.iter().any(|x| eqsat_expr_uses_extract(sig, x))
+        }
+        MlExpr::Rec(fs) => fs.iter().any(|(_, v)| eqsat_expr_uses_extract(sig, v)),
+        MlExpr::Match(s, bs) => {
+            eqsat_expr_uses_extract(sig, s)
+                || bs.iter().any(|(_, b)| eqsat_expr_uses_extract(sig, b))
+        }
+        _ => false,
+    }
+}
+
+fn emit_eqsat_body(sig: &Signature, e: &MlExpr, out: &mut String) {
+    match e {
+        MlExpr::Let(x, rhs, body) => {
+            let xs = sig.interner.resolve(*x);
+            if xs == "_" {
+                emit_eqsat_body(sig, rhs, out);
+                out.push_str(";\n        ");
+                emit_eqsat_body(sig, body, out);
+            } else {
+                let id = escape_rust_ident(xs);
+                let _ = write!(out, "let {id} = ");
+                emit_eqsat_body(sig, rhs, out);
+                out.push_str(";\n        ");
+                emit_eqsat_body(sig, body, out);
+            }
+        }
+        MlExpr::App(_, _) => {
+            let mut args = Vec::new();
+            let mut cur = e;
+            while let MlExpr::App(f, a) = cur {
+                args.push(a.as_ref());
+                cur = f.as_ref();
+            }
+            args.reverse();
+            if let MlExpr::Global(g) = cur {
+                match (lookup_rust_tag(sig, *g), args.as_slice()) {
+                    (Some("@eqsat_saturate"), [rules_arg]) => {
+                        let mut arg_s = String::new();
+                        emit_eqsat_body(sig, rules_arg, &mut arg_s);
+                        let _ = write!(
+                            out,
+                            "{{\n\
+                             \x20           let mut __loaded = Vec::with_capacity(({arg_s}).len());\n\
+                             \x20           for __col in {arg_s} {{\n\
+                             \x20               __loaded.push(__col.load(db).map_err(|e| ::tir_egglog::Error::Unsupported(e.to_string()))?);\n\
+                             \x20           }}\n\
+                             \x20           let __c = match __color {{\n\
+                             \x20               Some(__c) => __c,\n\
+                             \x20               None => {{\n\
+                             \x20                   __mark = db.mark();\n\
+                             \x20                   let __c = db.color(&[]);\n\
+                             \x20                   __color = Some(__c);\n\
+                             \x20                   __c\n\
+                             \x20               }}\n\
+                             \x20           }};\n\
+                             \x20           let mut __refs: Vec<(&mut ::tir_egglog::Program, &str)> = __loaded\n\
+                             \x20               .iter_mut()\n\
+                             \x20               .map(|(p, rs)| (p, *rs))\n\
+                             \x20               .collect();\n\
+                             \x20           ::tir_egglog::Program::saturate_in(db, __c, &mut __refs, &[])?;\n\
+                             \x20       }}"
+                        );
+                        return;
+                    }
+                    (Some("@eqsat_extract"), [cost_arg]) => {
+                        let mut arg_s = String::new();
+                        emit_eqsat_body(sig, cost_arg, &mut arg_s);
+                        let _ = write!(
+                            out,
+                            "{{\n\
+                             \x20           let __c = match __color {{\n\
+                             \x20               Some(__c) => __c,\n\
+                             \x20               None => {{\n\
+                             \x20                   __mark = db.mark();\n\
+                             \x20                   let __c = db.color(&[]);\n\
+                             \x20                   __color = Some(__c);\n\
+                             \x20                   __c\n\
+                             \x20               }}\n\
+                             \x20           }};\n\
+                             \x20           db.commit_extracted_in(__c, __mark, roots, carried, {arg_s})?;\n\
+                             \x20           __committed = true;\n\
+                             \x20       }}"
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            emit_eqsat_body(sig, cur, out);
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                emit_eqsat_body(sig, a, out);
+            }
+            out.push(')');
+        }
+        MlExpr::Var(x) => out.push_str(&escape_rust_ident(sig.interner.resolve(*x))),
+        MlExpr::Global(g) => {
+            if let Some(s) = lookup_rust_tag(sig, *g) {
+                out.push_str(s);
+            } else {
+                let name = sig.interner.resolve(*g);
+                out.push_str(&escape_rust_ident(name.rsplit("::").next().unwrap_or(name)));
+            }
+        }
+        MlExpr::Lit(Lit::Int(n)) => {
+            let _ = write!(out, "{n}i64");
+        }
+        MlExpr::Lit(Lit::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+        MlExpr::Lit(Lit::Str(s)) => {
+            let _ = write!(out, "{s:?}");
+        }
+        MlExpr::Lit(Lit::Unit) | MlExpr::Erased => out.push_str("()"),
+        _ => out.push_str("()"),
+    }
+}
+
+fn emit_eqsat_driver_fn(
+    sig: &Signature,
+    name: Sym,
+    rust_name: &str,
+    body: &MlExpr,
+    out: &mut String,
+) {
+    let mut cur_e = body;
+    let mut cur_ty = sig.types[&name].clone();
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut has_cost = false;
+    while let (MlExpr::Lam(x, b), Value::Pi(_, dom, cod)) = (cur_e, cur_ty.as_ref().clone()) {
+        let pname = escape_rust_ident(sig.interner.resolve(*x));
+        let pty = if is_rewrite_list_type(sig, &dom) {
+            "&[::tir_egglog::RuleCollection]".to_owned()
+        } else if is_cost_model_type(sig, &dom) {
+            has_cost = true;
+            "__M".to_owned()
+        } else if let Value::Ind(s, _) = dom.as_ref() {
+            lookup_rust_tag(sig, *s)
+                .map(str::to_owned)
+                .unwrap_or_else(|| "()".to_owned())
+        } else {
+            "()".to_owned()
+        };
+        params.push((pname, pty));
+        let next_v = std::rc::Rc::new(Value::Neutral(Neutral::Global(*x)));
+        cur_ty = nbe::apply_closure(&sig.values, &sig.interner, &cod, next_v)
+            .unwrap_or_else(|_| sig.val_unit.clone());
+        cur_e = b;
+    }
+    let uses_extract = eqsat_expr_uses_extract(sig, cur_e);
+    let generics = if has_cost {
+        "<__C: ::tir_egglog::extract::Cost, __M: ::tir_egglog::extract::TreeCostModel<__C>>"
+    } else {
+        ""
+    };
+    let _ = write!(
+        out,
+        "#[allow(unused_variables, unused_parens, clippy::all)]\n\
+         pub fn {rust_name}{generics}(\n\
+         \x20   db: &mut ::tir_egglog::Database,"
+    );
+    if uses_extract {
+        out.push_str(
+            "\n    roots: &[::tir_egglog::ExtractRoot],\n    carried: &[::tir_egglog::TableId],",
+        );
+    }
+    for (pname, pty) in &params {
+        let _ = write!(out, "\n    {pname}: {pty},");
+    }
+    out.push_str(
+        "\n) -> Result<(), ::tir_egglog::Error> {\n\
+         \x20   let mut __mark: u32 = 0;\n\
+         \x20   let mut __color: Option<::tir_egglog::Color> = None;\n\
+         \x20   let mut __committed = false;\n\
+         \x20   let __res: Result<(), ::tir_egglog::Error> = (|| {\n\
+         \x20       ",
+    );
+    emit_eqsat_body(sig, cur_e, out);
+    out.push_str(
+        ";\n\
+         \x20       Ok(())\n\
+         \x20   })();\n\
+         \x20   if !__committed {\n\
+         \x20       if let Some(__c) = __color {\n\
+         \x20           db.drop_color(__c);\n\
+         \x20       }\n\
+         \x20   }\n\
+         \x20   __res\n\
+         }\n\n",
+    );
+}
+
 fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool) -> String {
     let mut out = String::with_capacity(8192);
-    emit_prelude(&mut out);
+    emit_prelude(b, &mut out);
 
     // 1. Eq-sort enums
     for en in &b.enums {
         emit_eq_enum(en, &mut out);
+        emit_enum_table_getters(en, &mut out);
     }
 
     // 2. Linked native operation declarations
@@ -1321,7 +1895,11 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool) -> Stri
         }
         // 9b. CDSL pass driver functions
         for f in &b.fns {
-            crate::emit_rust::emit_driver_fn(sig, f.qname, &f.rust_name, &f.body, &mut out);
+            if f.is_eqsat {
+                emit_eqsat_driver_fn(sig, f.qname, &f.rust_name, &f.body, &mut out);
+            } else {
+                crate::emit_rust::emit_driver_fn(sig, f.qname, &f.rust_name, &f.body, &mut out);
+            }
         }
     }
 

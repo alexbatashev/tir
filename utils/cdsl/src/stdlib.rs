@@ -32,13 +32,6 @@ pub(crate) fn embedded_std() -> ModuleNode {
             "<std>/ir/rewrites.cdsl",
         ),
     );
-    ir_children.insert(
-        "integers".to_owned(),
-        leaf(
-            include_str!("../stdlib/std/ir/integers.cdsl"),
-            "<std>/ir/integers.cdsl",
-        ),
-    );
 
     let mut std_children = HashMap::new();
     std_children.insert(

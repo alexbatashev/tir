@@ -495,3 +495,426 @@ pub let run: Schedule = Schedule::Once(List(seed));
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn container_sorts_mutually_recursive_enums_and_rewrite_lowering_execute() {
+    use tir_egglog::{
+        Database, ExtractRoot,
+        extract::DEFAULT_COST_MODEL,
+        sort::{Container, VecKind},
+    };
+
+    let source = r#"
+use std::core::*;
+use std::ir::{Bits, OperationKind};
+use std::bits;
+
+pub mod ops {
+    use std::core::*;
+    use std::ir::Bits;
+    use std::bits;
+
+    pub let addi<w: Nat> = op {
+        signature: (lhs: Bits<w>, rhs: Bits<w>) -> (res: Bits<w>),
+        exec: |lhs, rhs| bits::add_wrap(lhs, rhs),
+        interfaces: (Pure, Commutative),
+    };
+
+    pub let muli<w: Nat> = op {
+        signature: (lhs: Bits<w>, rhs: Bits<w>) -> (res: Bits<w>),
+        exec: |lhs, rhs| bits::mul_wrap(lhs, rhs),
+        interfaces: (Pure, Commutative),
+    };
+}
+
+pub enum Op {
+    Node(OperationKind, Vec<Val>),
+}
+
+pub enum Val {
+    Res(Op, Int),
+    Leaf(Int),
+}
+
+extract egglog Op => "Op" [ Node => "OpNode" ];
+extract egglog Val => "Val" [ Res => "Res", Leaf => "Leaf" ];
+
+pub let Root: Relation<(Val,)>;
+
+let match_args = rec |mt: (Term, Int) -> (Atom, List<Fact>, Int), args_v: Atom, idx: Int, ts: List<Term>, next: Int| -> (List<Fact>, Int) {
+    match ts {
+        List::Nil => (List(fact(vec_length(args_v) == int_lit(idx))), next),
+        List::Cons(t, rest) => {
+            let cur = mt(t, next);
+            let tail = match_args(mt, args_v, idx + 1, rest, cur._2);
+            (
+                append(
+                    List(fact(vec_get(args_v, int_lit(idx)) == cur._0)),
+                    append(cur._1, tail._0),
+                ),
+                tail._1,
+            )
+        },
+    }
+};
+
+let match_term = rec |t: Term, next: Int| -> (Atom, List<Fact>, Int) {
+    match t {
+        Term::TVar(a) => (a, List(), next),
+        Term::TOp(op_def, operands) => {
+            let op_v = Atom::VarId(next);
+            let args_v = Atom::VarId(next + 1);
+            let res_v = Atom::VarId(next + 2);
+            let sub = match_args(match_term, args_v, 0, operands, next + 3);
+            (
+                res_v,
+                append(
+                    List(
+                        fact(Op::Node(op_decl_atom(op_def), args_v) == op_v),
+                        fact(Val::Res(op_v, 0) == res_v),
+                    ),
+                    sub._0,
+                ),
+                sub._1,
+            )
+        },
+        _ => (Atom::VarId(next), List(), next + 1),
+    }
+};
+
+let build_term = rec |t: Term| -> Atom {
+    match t {
+        Term::TVar(a) => a,
+        Term::TOp(op_def, operands) => {
+            let built = map(|o: Term| -> Atom { build_term(o) }, operands);
+            atom(Val::Res(Op::Node(op_decl_atom(op_def), vec_of(built)), 0))
+        },
+        _ => Atom::VarId(0),
+    }
+};
+
+let lower_one = rec |prefix: String, idx: Int, rw: Rewrite, next: Int| -> Rule {
+    match rw {
+        Rewrite::Forall(f) =>
+            lower_one(prefix, idx, f(Term::TVar(Atom::VarId(next))), next + 1),
+        Rewrite::Equiv(lhs, _, rhs) => {
+            let m = match_term(lhs, next);
+            let target = build_term(rhs);
+            Rule::ClauseIdx(prefix, idx, m._1, List(action(union(m._0, target))))
+        },
+        Rewrite::Refine(lhs, _, rhs) => {
+            let m = match_term(lhs, next);
+            let target = build_term(rhs);
+            Rule::ClauseIdx(prefix, idx, m._1, List(action(union(m._0, target))))
+        },
+        Rewrite::Raw(r) => r,
+    }
+};
+
+pub let lower_rewrites = |prefix: String, rules: List<Rewrite>| -> List<Rule> {
+    map_indexed(0, |i: Int, rw: Rewrite| -> Rule { lower_one(prefix, i, rw, 0) }, rules)
+};
+
+extract egglog lower_rewrites => "@rewrite_lower";
+extract rust match_args     => "@ct";
+extract rust match_term     => "@ct";
+extract rust build_term     => "@ct";
+extract rust lower_one      => "@ct";
+extract rust lower_rewrites => "@ct";
+
+let factor_mul<x, y, f>: Rewrite(
+    ops::addi(ops::muli(x, f), ops::muli(y, f)) -> ops::muli(ops::addi(x, y), f)
+);
+extract rust factor_mul => "@ct";
+
+pub let rewrites = || -> List<Rewrite> { List(factor_mul) };
+"#;
+
+    let mut checked = compile_source(source).unwrap();
+    let ml = checked
+        .erase_for_mode(None, tir_cdsl::erase::EraseMode::Program)
+        .unwrap();
+    let bundle = ml
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            tir_cdsl::erase::MlDecl::ProgramBundle(b) => Some(b),
+            _ => None,
+        })
+        .expect("program bundle");
+
+    let mut engine = EGraph::default();
+    let db = engine.database_mut();
+    struct AddiDecl;
+    impl tir_egglog::NativeDeclaration for AddiDecl {
+        const NAME: &'static str = "ops.addi";
+        const SYMBOL: &'static str = "@cdsl:decl:ops.addi";
+    }
+    struct MuliDecl;
+    impl tir_egglog::NativeDeclaration for MuliDecl {
+        const NAME: &'static str = "ops.muli";
+        const SYMBOL: &'static str = "@cdsl:decl:ops.muli";
+    }
+    db.bind_declaration::<AddiDecl>().unwrap();
+    db.bind_declaration::<MuliDecl>().unwrap();
+
+    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
+    let mut prog = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+
+    let op_node = db.table("OpNode").unwrap();
+    let res_tbl = db.table("Res").unwrap();
+    let leaf_tbl = db.table("Leaf").unwrap();
+    let root_tbl = db.table("Root").unwrap();
+
+    let addi = db.base(db.declaration("@cdsl:decl:ops.addi").unwrap());
+    let muli = db.base(db.declaration("@cdsl:decl:ops.muli").unwrap());
+    let zero = db.base(0_i64);
+    let x = db.entry(leaf_tbl, &[db.base(1_i64)]).unwrap();
+    let y = db.entry(leaf_tbl, &[db.base(2_i64)]).unwrap();
+    let f = db.entry(leaf_tbl, &[db.base(3_i64)]).unwrap();
+
+    let mk_bin = |db: &mut Database, op_k, a, b| {
+        let vec = db.container(Container::<VecKind>::new(vec![a, b], [true, true]));
+        let op = db.entry(op_node, &[op_k, vec]).unwrap();
+        db.entry(res_tbl, &[op, zero]).unwrap()
+    };
+
+    let xf = mk_bin(db, muli, x, f);
+    let yf = mk_bin(db, muli, y, f);
+    let sum = mk_bin(db, addi, xf, yf);
+    db.insert(root_tbl, &[sum]).unwrap();
+    db.rebuild().unwrap();
+
+    let mark = db.mark();
+    let color = db.color(&[]);
+    let rs_name = bundle.collections[0].ruleset_name.as_str();
+    Program::saturate_in(db, color, &mut [(&mut prog, rs_name)], &[]).unwrap();
+    db.commit_extracted_in(
+        color,
+        mark,
+        &[ExtractRoot::Table(root_tbl)],
+        &[],
+        DEFAULT_COST_MODEL,
+    )
+    .unwrap();
+
+    // After factoring `addi(muli(x, f), muli(y, f)) -> muli(addi(x, y), f)`,
+    // the single root must be `Res(OpNode(muli, [Res(OpNode(addi, [x, y]), 0), f]), 0)`.
+    let roots: Vec<_> = db.rows(root_tbl).map(|r| r[0]).collect();
+    assert_eq!(roots.len(), 1);
+    let root_op = db
+        .rows(res_tbl)
+        .find(|r| db.find(r[2]) == db.find(roots[0]))
+        .expect("root Res row")[0];
+    let root_kind = db
+        .rows(op_node)
+        .find(|r| db.find(r[2]) == db.find(root_op))
+        .expect("root OpNode row")[0];
+    assert_eq!(db.native_identity(root_kind).unwrap().as_str(), "ops.muli");
+    // Unreachable original ops (the two muli + outer addi) must have been swept.
+    assert_eq!(db.rows(op_node).count(), 2);
+}
+
+#[test]
+fn cross_package_eqsat_driver_and_pub_use_compile_without_schema_duplication() {
+    if let Ok(batch) = env::var("CDSL_TEST_BUILD_BATCH") {
+        let core_lib = PathBuf::from(env::var("CDSL_TEST_CORE_PKG").unwrap());
+        let packages = vec![("core_pkg".to_owned(), core_lib)];
+        tir_cdsl::compile_with_packages(
+            &packages,
+            batch.lines().map(|line| {
+                let mut parts = line.split('\t');
+                let filter = parts.next().unwrap();
+                let dest = parts.next().unwrap();
+                (filter, RustProgram(dest))
+            }),
+        )
+        .unwrap();
+        return;
+    }
+
+    let core_sources = Sources::new();
+    let core_lib = core_sources.write(
+        "defs/lib.cdsl",
+        r#"
+pub mod ir;
+pub mod eqsat;
+"#,
+    );
+    core_sources.write(
+        "defs/ir.cdsl",
+        r#"
+use std::core::*;
+use std::ir::OperationKind;
+
+pub enum Op {
+    Node(OperationKind, Vec<Val>),
+}
+
+pub enum Val {
+    Res(Op, Int),
+}
+
+extract egglog Op => "Op" [ Node => "OpNode" ];
+extract egglog Val => "Val" [ Res => "Res" ];
+
+let lower_one = rec |prefix: String, idx: Int, rw: Rewrite, next: Int| -> Rule {
+    match rw {
+        Rewrite::Forall(f) =>
+            lower_one(prefix, idx, f(Term::TVar(Atom::VarId(next))), next + 1),
+        Rewrite::Equiv(lhs, _, rhs) => match lhs {
+            Term::TOp(op_def, ops) => match ops {
+                List::Cons(t0, tail0) => match tail0 {
+                    List::Cons(t1, _) => {
+                        let a = term_to_atom(t0);
+                        let b = term_to_atom(t1);
+                        let rv = term_to_atom(rhs);
+                        let op_v = Atom::VarId(next);
+                        let args_v = Atom::VarId(next + 1);
+                        let res_v = Atom::VarId(next + 2);
+                        Rule::ClauseIdx(
+                            prefix,
+                            idx,
+                            List(
+                                fact(Op::Node(op_decl_atom(op_def), args_v) == op_v),
+                                fact(vec_length(args_v) == int_lit(2)),
+                                fact(vec_get(args_v, int_lit(0)) == a),
+                                fact(vec_get(args_v, int_lit(1)) == b),
+                                fact(Val::Res(op_v, 0) == res_v),
+                            ),
+                            List(action(union(res_v, rv))),
+                        )
+                    },
+                    _ => Rule::ClauseIdx(prefix, idx, List(), List()),
+                },
+                _ => Rule::ClauseIdx(prefix, idx, List(), List()),
+            },
+            _ => Rule::ClauseIdx(prefix, idx, List(), List()),
+        },
+        _ => Rule::ClauseIdx(prefix, idx, List(), List()),
+    }
+};
+
+pub let lower_rewrites = |prefix: String, rules: List<Rewrite>| -> List<Rule> {
+    map_indexed(0, |i: Int, rw: Rewrite| -> Rule { lower_one(prefix, i, rw, 0) }, rules)
+};
+
+extract egglog lower_rewrites => "@rewrite_lower";
+extract rust lower_one      => "@ct";
+extract rust lower_rewrites => "@ct";
+"#,
+    );
+    core_sources.write(
+        "defs/eqsat/mod.cdsl",
+        r#"
+use std::core::*;
+
+mod rewrites;
+
+pub use rewrites::core_rewrites;
+
+pub let run = |rules: List<Rewrite>, cost: CostModel| {
+    std::saturate(rules);
+    std::extract(cost)
+};
+"#,
+    );
+    core_sources.write(
+        "defs/eqsat/rewrites.cdsl",
+        r#"
+use std::core::*;
+use std::ir::Bits;
+use std::bits;
+
+pub let same_op<w: Nat> = op {
+    signature: (a: Bits<w>, b: Bits<w>) -> (res: Bits<w>),
+    exec: |a, b| bits::and(a, b),
+    interfaces: (Pure),
+};
+
+let idemp<x>: Rewrite(same_op(x, x) -> x);
+extract rust idemp => "@ct";
+
+pub let core_rewrites = || -> List<Rewrite> { List(idemp) };
+"#,
+    );
+
+    // Compile the core eqsat pass driver (`pub use` + `std::saturate` + `std::extract` + `CostModel`).
+    let core_built = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cross_package_eqsat_driver_and_pub_use_compile_without_schema_duplication",
+            "--nocapture",
+        ])
+        .env("CARGO_MANIFEST_DIR", &core_sources.0)
+        .env("CARGO_PKG_NAME", "core_pkg")
+        .env("OUT_DIR", core_sources.0.join("out"))
+        .env("CDSL_TEST_CORE_PKG", &core_lib)
+        .env("CDSL_TEST_BUILD_BATCH", "core_pkg::eqsat::*\teqsat.rs\n")
+        .output()
+        .unwrap();
+    assert!(
+        core_built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&core_built.stderr)
+    );
+    let eqsat_rs = fs::read_to_string(core_sources.0.join("out/eqsat.rs")).unwrap();
+    assert!(
+        eqsat_rs.contains("pub fn core_rewrites() -> ::tir_egglog::RuleCollection"),
+        "{eqsat_rs}"
+    );
+    assert!(
+        eqsat_rs.contains("pub fn run<__C: ::tir_egglog::extract::Cost"),
+        "{eqsat_rs}"
+    );
+    assert!(eqsat_rs.contains("Program::saturate_in"), "{eqsat_rs}");
+    assert!(eqsat_rs.contains("commit_extracted_in"), "{eqsat_rs}");
+    assert!(!eqsat_rs.contains("pub struct OperationId"), "{eqsat_rs}");
+
+    // Compile an external dialect crate that imports `core_pkg::ir::*` with ZERO duplicated tables.
+    let ext_sources = Sources::new();
+    ext_sources.write(
+        "defs/lib.cdsl",
+        r#"
+use std::core::*;
+use core_pkg::ir::*;
+use std::ir::Bits;
+use std::bits;
+
+pub let keep_left<w: Nat> = op {
+    signature: (a: Bits<w>, b: Bits<w>) -> (res: Bits<w>),
+    exec: |a, b| a,
+    interfaces: (Pure),
+};
+
+let keep_same<x>: Rewrite(keep_left(x, x) -> x);
+extract rust keep_same => "@ct";
+
+pub let ext_rewrites = || -> List<Rewrite> { List(keep_same) };
+"#,
+    );
+    let ext_built = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cross_package_eqsat_driver_and_pub_use_compile_without_schema_duplication",
+            "--nocapture",
+        ])
+        .env("CARGO_MANIFEST_DIR", &ext_sources.0)
+        .env("CARGO_PKG_NAME", "ext_pkg")
+        .env("OUT_DIR", ext_sources.0.join("out"))
+        .env("CDSL_TEST_CORE_PKG", &core_lib)
+        .env("CDSL_TEST_BUILD_BATCH", "ext_pkg::*\text_rules.rs\n")
+        .output()
+        .unwrap();
+    assert!(
+        ext_built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ext_built.stderr)
+    );
+    let ext_rs = fs::read_to_string(ext_sources.0.join("out/ext_rules.rs")).unwrap();
+    assert!(
+        ext_rs.contains("pub fn ext_rewrites() -> ::tir_egglog::RuleCollection"),
+        "{ext_rs}"
+    );
+    assert!(ext_rs.contains("@cdsl:decl:.keep_left"), "{ext_rs}");
+}
