@@ -851,3 +851,53 @@ fn commit_extracted_in_rewrites_roots_in_place_reclaims_ids_and_preserves_sharin
     );
     Ok(())
 }
+
+#[test]
+fn commit_extracted_keeps_scalar_containers_colliding_with_dead_ids() -> Result<(), Error> {
+    use tir_egglog::extract::DEFAULT_COST_MODEL;
+    use tir_egglog::sort::{Container, VecKind};
+    use tir_egglog::{ExtractRoot, Extractor, SortKind};
+
+    let mut db = Database::new();
+    let int = db.sort("i64")?;
+    let node = db.add_sort("Node", SortKind::Eq);
+    let int_vec = db.add_container_sort::<VecKind>("IntVec", &[int])?;
+    let old_ctor = db.add_constructor("Old", &[], node);
+    let kept_ctor = db.add_constructor("Kept", &[int_vec], node);
+    let root = db.add_function("Root", &[int], node, Merge::AssertEq);
+    db.set_cost(old_ctor, 10);
+    db.set_cost(kept_ctor, 1);
+
+    // Base value 0 and e-class id 0 share raw id 0 across disjoint spaces.
+    let base_zero = db.base(0_i64);
+    let old = db.entry(old_ctor, &[])?;
+    assert_eq!(base_zero.raw(), old.raw());
+    let tags = db.container(Container::<VecKind>::new(vec![base_zero], [false, false]));
+    let kept = db.entry(kept_ctor, &[tags])?;
+    let k0 = db.base(0_i64);
+    let k1 = db.base(1_i64);
+    db.insert(root, &[k0, old])?;
+    db.insert(root, &[k1, kept])?;
+    db.rebuild()?;
+
+    let mark = db.mark();
+    let color = db.color(&[]);
+    db.union_in(color, old, kept);
+    db.rebuild()?;
+    db.commit_extracted_in(
+        color,
+        mark,
+        &[ExtractRoot::Key(root, vec![k0])],
+        &[],
+        DEFAULT_COST_MODEL,
+    )?;
+
+    let r0 = db.lookup(root, &[k0]).unwrap();
+    let r1 = db.lookup(root, &[k1]).unwrap();
+    assert_eq!(db.rows(kept_ctor).count(), 1, "Kept row must not be swept");
+    let (dag0, t0) = Extractor::new(&db).best(r0)?;
+    let (dag1, t1) = Extractor::new(&db).best(r1)?;
+    assert_eq!(dag0.to_string(t0), "(Kept (vec-of 0))");
+    assert_eq!(dag1.to_string(t1), "(Kept (vec-of 0))");
+    Ok(())
+}

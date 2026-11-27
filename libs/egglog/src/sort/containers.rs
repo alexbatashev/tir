@@ -73,7 +73,11 @@ impl<K: ContainerKind> ContainerValue for Container<K> {
     }
 
     fn iter(&self) -> impl Iterator<Item = Value> + '_ {
-        self.data.iter().copied()
+        self.data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.ids[*i % 2])
+            .map(|(_, &v)| v)
     }
 }
 
@@ -580,7 +584,10 @@ impl ContainerValue for FunctionContainer {
     }
 
     fn iter(&self) -> impl Iterator<Item = Value> + '_ {
-        self.args.iter().map(|(_, value)| *value)
+        self.args
+            .iter()
+            .filter(|(sort, _)| holds_ids(sort))
+            .map(|(_, value)| *value)
     }
 }
 
