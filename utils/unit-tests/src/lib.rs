@@ -139,5 +139,7 @@ mod egglog {
     mod colors;
     mod database;
     mod engine;
+    mod extract;
     mod groups;
+    mod program;
 }

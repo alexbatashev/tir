@@ -933,3 +933,102 @@ pub(crate) fn rebuilt(sort: &ArcSort) -> Option<Make> {
         .or_else(|| maker::<MapKind>(sort))
         .or_else(|| maker::<PairKind>(sort))
 }
+
+// The built-in container sort constructors that a program file can declare on load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContainerSpec {
+    Vec,
+    Set,
+    MultiSet,
+    Map,
+    Pair,
+}
+
+impl ContainerSpec {
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Vec => 3,
+            Self::Set => 4,
+            Self::MultiSet => 5,
+            Self::Map => 6,
+            Self::Pair => 7,
+        }
+    }
+
+    pub(crate) fn from_code(code: u32) -> Option<Self> {
+        match code {
+            3 => Some(Self::Vec),
+            4 => Some(Self::Set),
+            5 => Some(Self::MultiSet),
+            6 => Some(Self::Map),
+            7 => Some(Self::Pair),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn arity(self) -> usize {
+        match self {
+            Self::Vec | Self::Set | Self::MultiSet => 1,
+            Self::Map | Self::Pair => 2,
+        }
+    }
+}
+
+pub(crate) fn container_spec(sort: &ArcSort) -> Option<(ContainerSpec, Vec<ArcSort>)> {
+    if let Some(s) = downcast::<VecSort>(sort) {
+        Some((ContainerSpec::Vec, s.elements.clone()))
+    } else if let Some(s) = downcast::<SetSort>(sort) {
+        Some((ContainerSpec::Set, s.elements.clone()))
+    } else if let Some(s) = downcast::<MultiSetSort>(sort) {
+        Some((ContainerSpec::MultiSet, s.elements.clone()))
+    } else if let Some(s) = downcast::<MapSort>(sort) {
+        Some((ContainerSpec::Map, s.elements.clone()))
+    } else {
+        downcast::<PairSort>(sort).map(|s| (ContainerSpec::Pair, s.elements.clone()))
+    }
+}
+
+pub(crate) fn register_container_spec(
+    db: &mut Database,
+    name: &str,
+    spec: ContainerSpec,
+    elements: &[SortId],
+) -> Result<SortId, Error> {
+    match spec {
+        ContainerSpec::Vec => db.add_container_sort::<VecKind>(name, elements),
+        ContainerSpec::Set => db.add_container_sort::<SetKind>(name, elements),
+        ContainerSpec::MultiSet => db.add_container_sort::<MultiSetKind>(name, elements),
+        ContainerSpec::Map => db.add_container_sort::<MapKind>(name, elements),
+        ContainerSpec::Pair => db.add_container_sort::<PairKind>(name, elements),
+    }
+}
+
+impl Database {
+    /// Declare a container sort of kind `K` over `elements` and register its primitives.
+    pub fn add_container_sort<K: ContainerKind>(
+        &mut self,
+        name: &str,
+        elements: &[SortId],
+    ) -> Result<SortId, Error> {
+        if elements.len() != K::ARITY {
+            return Err(Error::Arity {
+                table: name.to_owned(),
+                expected: K::ARITY,
+                found: elements.len(),
+            });
+        }
+        let elements: Vec<ArcSort> = elements
+            .iter()
+            .map(|&s| self.schema().sort(s).arcsort().clone())
+            .collect();
+        let sort = Arc::new(Collection::<K> {
+            name: name.to_owned(),
+            elements,
+            kind: PhantomData,
+        });
+        let id = self.add_arcsort(sort.clone());
+        K::register(&sort, self);
+        super::register_generic(self, id);
+        Ok(id)
+    }
+}

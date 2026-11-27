@@ -612,3 +612,242 @@ fn a_naive_scheduler_stops_after_its_effects_saturate() -> Result<(), Error> {
     assert_eq!(eg.get_size("S"), 2);
     Ok(())
 }
+
+#[test]
+fn commit_extracted_in_rewrites_roots_in_place_reclaims_ids_and_preserves_sharing(
+) -> Result<(), Error> {
+    use tir_egglog::extract::{DagCostModel, TreeCostModelFromDag};
+    use tir_egglog::sort::{VecContainer, VecKind};
+    use tir_egglog::{Color, ExtractRoot, Extractor, Schedule, SortKind, TableId};
+
+    struct TableOpCost {
+        op_node: TableId,
+        op_cost: TableId,
+        color: Color,
+    }
+
+    impl DagCostModel<u64> for TableOpCost {
+        fn base_value_cost(&self, _: &Database, _: &ArcSort, _: Value) -> u64 {
+            0
+        }
+
+        fn enode_cost(&self, db: &Database, func: &TableSchema, enode: &Enode<'_>) -> u64 {
+            if func.name() == db.schema().table(self.op_node).name() {
+                db.lookup_in(self.color, self.op_cost, &[enode.children[0]])
+                    .map(|v| db.base_value::<i64>(v).max(0) as u64)
+                    .unwrap_or(1)
+            } else {
+                0
+            }
+        }
+    }
+
+    let mut db = Database::new();
+    let int = db.sort("i64")?;
+    let val = db.add_sort("Val", SortKind::Eq);
+    let op = db.add_sort("Op", SortKind::Eq);
+    let val_vec = db.add_container_sort::<VecKind>("ValVec", &[val])?;
+    let op_node = db.add_constructor("OpNode", &[int, val_vec], op);
+    let res = db.add_constructor("Res", &[op, int], val);
+    let param = db.add_constructor("Param", &[int], val);
+    let hidden = db.add_constructor("HiddenVal", &[], val);
+    db.set_unextractable(hidden, true);
+    let root = db.add_function("Root", &[int], val, Merge::AssertEq);
+    let val_ty = db.add_function("ValTy", &[val], int, Merge::AssertEq);
+    let defined = db.add_relation("Defined", &[val]);
+    let op_cost = db.add_function("OpCost", &[int], int, Merge::New);
+
+    // Op kinds: 1 = Const(0), 2 = Const(2), 3 = Mul, 4 = Add, 5 = Xor.
+    let mut rules = Rules::new();
+    let vlen = exprs::call("vec-length", vec![exprs::var("args")]);
+    let vget0 = exprs::call("vec-get", vec![exprs::var("args"), exprs::int(0)]);
+    let vget1 = exprs::call("vec-get", vec![exprs::var("args"), exprs::int(1)]);
+    let v_xx = exprs::call("vec-of", vec![exprs::var("x"), exprs::var("x")]);
+    let v_empty = exprs::call("vec-empty", vec![]);
+    rules.rule(
+        &db,
+        "eqsat",
+        facts![
+            (= v (Res o 0))
+            (= o (OpNode 3 args))
+            (= (unquote vlen.clone()) 2)
+            (= x (unquote vget0.clone()))
+            (= c (unquote vget1.clone()))
+            (= c (Res oc 0))
+            (= oc (OpNode 2 cargs))
+            (= (ValTy v) ty)
+        ],
+        actions![
+            (let a (OpNode 4 (unquote v_xx)))
+            (let va (Res a 0))
+            (union v va)
+            (set (ValTy va) ty)
+            (Defined va)
+        ],
+    )?;
+    rules.rule(
+        &db,
+        "eqsat",
+        facts![
+            (= v (Res o 0))
+            (= o (OpNode 5 args))
+            (= (unquote vlen) 2)
+            (= x (unquote vget0))
+            (= x (unquote vget1))
+            (= (ValTy v) ty)
+        ],
+        actions![
+            (let z (OpNode 1 (unquote v_empty)))
+            (let vz (Res z 0))
+            (union v vz)
+            (set (ValTy vz) ty)
+            (Defined vz)
+        ],
+    )?;
+    let mut program = rules.compile(&db)?;
+
+    // Build two roots sharing `x = Param(0)` and `c2 = Res(OpNode(2, []), 0)`:
+    //   Root(0) = Xor(Mul(x, c2), Add(x, x))   (optimizes in 2 rounds to Const(0))
+    //   Root(1) = Mul(x, c2)                   (untouched when committing only Root(0))
+    let [k0, k1, k2, k3, k4, k5] = [0_i64, 1, 2, 3, 4, 5].map(|n| db.base(n));
+    let ty32 = db.base(32_i64);
+    let empty = db.container(VecContainer::new(vec![], [true, true]));
+    let x = db.entry(param, &[k0])?;
+    let oc2 = db.entry(op_node, &[k2, empty])?;
+    let c2 = db.entry(res, &[oc2, k0])?;
+    let xc2 = db.container(VecContainer::new(vec![x, c2], [true, true]));
+    let omul = db.entry(op_node, &[k3, xc2])?;
+    let vmul = db.entry(res, &[omul, k0])?;
+    let xx = db.container(VecContainer::new(vec![x, x], [true, true]));
+    let oadd = db.entry(op_node, &[k4, xx])?;
+    let vadd = db.entry(res, &[oadd, k0])?;
+    let ma = db.container(VecContainer::new(vec![vmul, vadd], [true, true]));
+    let oxor = db.entry(op_node, &[k5, ma])?;
+    let vxor = db.entry(res, &[oxor, k0])?;
+    for v in [x, c2, vmul, vadd, vxor] {
+        db.insert(val_ty, &[v, ty32])?;
+        db.insert(defined, &[v])?;
+    }
+    db.insert(root, &[k0, vxor])?;
+    db.insert(root, &[k1, vmul])?;
+    for (k, cost) in [(k1, 0_i64), (k2, 0), (k3, 4), (k4, 1), (k5, 1)] {
+        let cost = db.base(cost);
+        db.insert(op_cost, &[k, cost])?;
+    }
+    db.rebuild()?;
+
+    // Atomicity check: unextractable root fails without mutating base or dropping color.
+    let unext_key = db.base(99_i64);
+    let unext = db.entry(hidden, &[])?;
+    let bad_mark = db.mark();
+    let bad_color = db.color(&[]);
+    db.insert_in(bad_color, root, &[unext_key, unext])?;
+    let err = db.commit_extracted_in(
+        bad_color,
+        bad_mark,
+        &[ExtractRoot::Key(root, vec![unext_key])],
+        &[val_ty, defined],
+        TreeCostModelFromDag(TableOpCost {
+            op_node,
+            op_cost,
+            color: bad_color,
+        }),
+    );
+    assert!(matches!(err, Err(Error::ExtractError(_))));
+    assert!(db.lookup_in(bad_color, root, &[unext_key]).is_some());
+    db.drop_color(bad_color);
+
+    // Partial commit of Root(0) only: Root(1) keeps Mul(x, c2) & shared c2/x intact.
+    let mark1 = db.mark();
+    let color1 = db.color(&[]);
+    program.run_in(&mut db, color1, &Schedule::saturate("eqsat"), &[])?;
+    db.commit_extracted_in(
+        color1,
+        mark1,
+        &[ExtractRoot::Key(root, vec![k0])],
+        &[val_ty, defined],
+        TreeCostModelFromDag(TableOpCost {
+            op_node,
+            op_cost,
+            color: color1,
+        }),
+    )?;
+
+    let r0_after = db.lookup(root, &[k0]).unwrap();
+    let r1_after = db.lookup(root, &[k1]).unwrap();
+    assert_eq!(r1_after, vmul, "untouched Root(1) stays intact");
+    assert_ne!(
+        db.find(vxor),
+        db.find(r0_after),
+        "base union-find must have zero color pollution"
+    );
+    assert_eq!(db.lookup(val_ty, &[r0_after]), Some(ty32));
+    assert!(db.lookup(defined, &[r0_after]).is_some());
+    assert_eq!(
+        db.lookup(val_ty, &[vxor]),
+        None,
+        "dead old Root(0) metadata swept"
+    );
+    assert_eq!(
+        db.lookup(val_ty, &[vadd]),
+        None,
+        "dead exclusive subexpr swept"
+    );
+    assert_eq!(
+        db.lookup(val_ty, &[vmul]),
+        Some(ty32),
+        "shared subexpr kept for Root(1)"
+    );
+    let (dag0, t0) = Extractor::new(&db).best(r0_after)?;
+    assert_eq!(dag0.to_string(t0), "(Res (OpNode 1 (vec-empty)) 0)");
+
+    // Full table commit of Root with default costs flips Root(1) from Mul(x, c2) to Add(x, x).
+    let mark2 = db.mark();
+    let color2 = db.color(&[]);
+    program.run_in(&mut db, color2, &Schedule::saturate("eqsat"), &[])?;
+    db.commit_extracted_in(
+        color2,
+        mark2,
+        &[ExtractRoot::Table(root)],
+        &[val_ty, defined],
+        TreeCostModelFromDag(TableOpCost {
+            op_node,
+            op_cost,
+            color: color2,
+        }),
+    )?;
+    let r1_opt = db.lookup(root, &[k1]).unwrap();
+    let (dag1, t1) = Extractor::new(&db).best(r1_opt)?;
+    assert_eq!(
+        dag1.to_string(t1),
+        "(Res (OpNode 4 (vec-of (Param 0) (Param 0))) 0)"
+    );
+    assert_eq!(db.lookup(val_ty, &[r1_opt]), Some(ty32));
+    assert_eq!(
+        db.rows(op_node).count(),
+        2,
+        "only Const(0) and Add(x,x) remain"
+    );
+
+    // Idempotent second pass: mark (uf.len) does not grow by a single ID!
+    let mark_steady = db.mark();
+    let color3 = db.color(&[]);
+    program.run_in(&mut db, color3, &Schedule::saturate("eqsat"), &[])?;
+    db.commit_extracted_in(
+        color3,
+        mark_steady,
+        &[ExtractRoot::Table(root)],
+        &[val_ty, defined],
+        TreeCostModelFromDag(TableOpCost {
+            op_node,
+            op_cost,
+            color: color3,
+        }),
+    )?;
+    assert_eq!(
+        db.mark(),
+        mark_steady,
+        "idempotent re-saturation and commit must allocate zero new IDs"
+    );
+    Ok(())
+}

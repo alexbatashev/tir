@@ -300,6 +300,13 @@ impl ContainerValues {
         );
     }
 
+    pub(crate) fn truncate(&mut self, mark: u32) {
+        for env in &mut self.envs {
+            env.truncate(mark);
+        }
+        self.revision += 1;
+    }
+
     pub(crate) fn adopt(
         &mut self,
         mark: u32,
