@@ -751,7 +751,7 @@ fn emit_enum_program_methods(en: &MlEqEnum, out: &mut String) {
              \x20       let db = &mut *self.db;\n\
              \x20       let table = db.table({:?})?;\n\
              \x20       let key = [{enc_args}];\n\
-             \x20       let value = db.entry(table, &key).ok_or_else(|| ::tir_egglog::Error::Unsupported(\"constructor entry failed\".into()))?;\n\
+             \x20       let value = db.entry(table, &key)?;\n\
              \x20       Ok(Class::new(db, value))\n\
              \x20   }}",
             v.egg_ctor
