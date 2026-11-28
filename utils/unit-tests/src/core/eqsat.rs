@@ -66,7 +66,7 @@ fn fixture() -> (Context, ModuleOp) {
                 %from_extra = test.keep_left %x, %x : !i8
                 %from_builtin = xori %x, %x : !i8
                 %result = addi %from_extra, %from_builtin : !i8
-                func.return %result
+                -> %result
             }
             func.func @late(%arg: !i8) -> !i8 {
                 %x = freeze %arg : !i8
@@ -74,7 +74,7 @@ fn fixture() -> (Context, ModuleOp) {
                 %from_exclusive = test.deferred_add %x, %zero : !i8
                 %from_builtin = test.deferred_xor %x, %x : !i8
                 %result = addi %from_exclusive, %from_builtin : !i8
-                func.return %result
+                -> %result
             }
             module_end
         }"#,
@@ -90,22 +90,8 @@ fn function(context: &Context, module: &ModuleOp, name: &str) -> FuncOp {
         .unwrap()
 }
 
-fn definition(context: &Context, op: &FuncOp) -> String {
-    let returned = op
-        .body_region()
-        .op_ids()
-        .into_iter()
-        .find_map(|id| context.get_op(id).as_op::<tir::func::ReturnOp>())
-        .and_then(|ret| ret.returned_value())
-        .unwrap();
-    let engine = context.egraph();
-    let db = engine.database();
-    let table = db.table(stringify!(Definition)).unwrap();
-    let chosen = db
-        .lookup(table, &[db.base(i64::from(returned.number()))])
-        .unwrap();
-    let (dag, term) = tir_egglog::Extractor::new(db).best(chosen).unwrap();
-    dag.to_string(term)
+fn returned_value(context: &Context, op: &FuncOp) -> tir::ValueId {
+    context.get_region(op.body_region().id()).results()[0]
 }
 
 #[test]
@@ -116,18 +102,12 @@ fn printing_after_eqsat_uses_the_live_return_operand() {
     pipeline.nest::<FuncOp>().add_pass(EqSatPass::new());
     pipeline.run(&context, module.id()).unwrap();
 
-    let live_operand = early
-        .body_region()
-        .op_ids()
-        .into_iter()
-        .find_map(|id| context.get_op(id).as_op::<tir::func::ReturnOp>())
-        .and_then(|ret| ret.returned_value())
-        .unwrap();
+    let live_operand = returned_value(&context, &early);
     let mut printed = String::new();
     tir::print_ir(&early, &context, &mut tir::IRFormatter::new(&mut printed)).unwrap();
     let printed_operand = printed.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
-        if fields.next()? != stringify!(func.return) {
+        if fields.next()? != stringify!(->) {
             return None;
         }
         fields.next()?.strip_prefix('%')?.parse::<u32>().ok()
@@ -151,19 +131,12 @@ fn lowering_exposes_only_the_checked_catalog_to_eqsat() {
     let mut baseline = PassManager::new();
     baseline.nest::<FuncOp>().add_pass(EqSatPass::new());
     baseline.run(&context, module.id()).unwrap();
-    let term = stringify!(ir::lowering::Expr::Input);
-    assert_eq!(
-        definition(&context, &early),
-        [
-            String::from('('),
-            term.to_owned(),
-            String::from(' '),
-            opaque.number().to_string(),
-            String::from(')')
-        ]
-        .concat()
-    );
-    assert!(definition(&context, &late).contains(stringify!(Expr::Apply)));
+    assert_eq!(returned_value(&context, &early), opaque);
+    let producer = context
+        .get_value(returned_value(&context, &late))
+        .defining_op()
+        .unwrap();
+    assert!(context.get_op(producer).is::<ops::AddIOp>());
 
     let (context, module) = fixture();
     let late = function(&context, &module, stringify!(late));
@@ -180,17 +153,98 @@ fn lowering_exposes_only_the_checked_catalog_to_eqsat() {
         .add_pass(LowerTestArithmetic)
         .add_pass(EqSatPass::new());
     lowered.run(&context, module.id()).unwrap();
+    assert_eq!(returned_value(&context, &late), defined);
+    tir::check_types(&context).unwrap();
+}
+
+fn operand_fixture() -> (Context, ModuleOp) {
+    let context = Context::with_default_dialects();
+    let input = include_str!(concat!(stringify!(eqsat_operands), stringify!(.tir)));
+    let module = parse_in(&context, input);
+    (context, module)
+}
+
+#[test]
+fn saturation_reads_edits_to_extracted_operations() {
+    let (context, module) = operand_fixture();
+    let factor = function(&context, &module, stringify!(factor));
+    let args = factor.body_region().ports();
+    let zero = factor
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<ops::ConstantOp>())
+        .unwrap()
+        .result();
+    let mut pass = EqSatPass::new();
+    pass.run(factor.id(), &context).unwrap();
+
+    let multiply = || {
+        let value = returned_value(&context, &factor);
+        let id = context.get_value(value).defining_op().unwrap();
+        context.get_op(id).as_op::<ops::MulIOp>().unwrap()
+    };
+    let product = multiply();
+    let sum = context
+        .get_value(product.operands()[0])
+        .defining_op()
+        .unwrap();
+    let addition = context.get_op(sum).as_op::<ops::AddIOp>().unwrap();
     assert_eq!(
-        definition(&context, &late),
-        [
-            String::from('('),
-            term.to_owned(),
-            String::from(' '),
-            defined.number().to_string(),
-            String::from(')')
-        ]
-        .concat()
+        addition.operands().as_slice(),
+        &[args[0].id(), args[1].id()]
     );
+    assert_eq!(product.operands()[1], args[2].id());
+
+    context.set_op_operand(addition.id(), 1, zero);
+    pass.run(factor.id(), &context).unwrap();
+    assert_eq!(
+        multiply().operands().as_slice(),
+        &[args[0].id(), args[2].id()]
+    );
+    tir::check_types(&context).unwrap();
+    let db = context.database();
+    assert!(
+        db.schema()
+            .tables()
+            .filter(|(_, table)| db.table(table.name()).is_ok())
+            .count()
+            <= 20
+    );
+}
+
+#[test]
+fn nested_extraction_preserves_uses_outside_the_pass_scope() {
+    let (context, module) = operand_fixture();
+    let capture = function(&context, &module, stringify!(capture));
+    let high = returned_value(&context, &capture);
+    let low = capture
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<ops::ConstantOp>())
+        .unwrap()
+        .result();
+    let loop_op = capture
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<tir::scf::ForOp>())
+        .unwrap();
+    let mut pass = EqSatPass::new();
+    pass.run(loop_op.id(), &context).unwrap();
+    let addition = loop_op
+        .regions()
+        .next()
+        .unwrap()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<ops::AddIOp>())
+        .unwrap();
+    context.set_op_operand(addition.id(), 1, low);
+    pass.run(loop_op.id(), &context).unwrap();
+    assert_eq!(returned_value(&context, &capture), high);
+    assert!(context.has_value(high));
     tir::check_types(&context).unwrap();
 }
 
@@ -215,8 +269,7 @@ fn assert_scoped_scalars(db: &mut tir_egglog::Database) {
 fn scoped_values_and_queries_use_their_captured_inputs() {
     use tir_egglog::Color;
 
-    let context = Context::new();
-    let mut engine = context.egraph();
+    let mut engine = tir_egglog::EGraph::default();
     let db = engine.database_mut();
     rules::install_schema(db).unwrap();
     assert_scoped_scalars(db);

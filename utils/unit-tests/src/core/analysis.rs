@@ -106,8 +106,7 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
     let before_b = scope(b.id());
     let after_unrelated_edit = scope(a.id());
     {
-        let engine = context.egraph();
-        let db = engine.database();
+        let db = &context.database();
         assert_eq!(
             before_a.table_ops().id(db).unwrap(),
             after_unrelated_edit.table_ops().id(db).unwrap()
@@ -127,36 +126,24 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
     let after_a = scope(a.id());
     let after_b = scope(b.id());
     {
-        let engine = context.egraph();
-        let db = engine.database();
+        let db = &context.database();
         assert_eq!(ops(&after_a, db), keys(&[a.id(), a_return]));
         assert_eq!(ops(&after_b, db), keys(&[b.id(), moved, b_return]));
         assert_eq!(ops(&before_a, db), keys(&[a.id(), moved, a_return]));
         assert_eq!(ops(&before_b, db), keys(&[b.id(), b_return]));
     }
 
-    let destination = a.body().id();
-    {
-        let mut engine = context.egraph();
-        let db = engine.database_mut();
-        let table = db.table("Operation").unwrap();
-        let id = db.base(i64::from(moved.number()));
-        let old: Vec<_> = db
-            .rows(table)
-            .find(|row| row[0] == id)
-            .unwrap()
-            .values()
-            .collect();
-        let mut new = old.clone();
-        new[3] = db.base(i64::from(destination.number()));
-        db.remove(table, &old);
-        db.insert(table, &new).unwrap();
-    }
+    context.insert(
+        tir::InsertionPoint::Block {
+            block: a.body().id(),
+            position: 0,
+        },
+        moved,
+    );
 
     let restored_a = scope(a.id());
     let restored_b = scope(b.id());
-    let engine = context.egraph();
-    let db = engine.database();
+    let db = &context.database();
     assert_eq!(ops(&restored_a, db), keys(&[a.id(), moved, a_return]));
     assert_eq!(ops(&restored_b, db), keys(&[b.id(), b_return]));
 }
@@ -227,8 +214,7 @@ fn cfg_analysis_identifies_loops_branches_and_memory_chains() {
     let irr = cfg::scope(&context, irr.id()).unwrap();
     let gis = cfg::scope(&context, gis.id()).unwrap();
     let mem = cfg::scope(&context, mem.id()).unwrap();
-    let engine = context.egraph();
-    let db = engine.database();
+    let db = &context.database();
 
     // One two-block irreducible SCC with one exit and no tail-loop witness.
     assert_eq!(irr.irred_loop(db).unwrap().count(), 1);

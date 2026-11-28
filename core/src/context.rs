@@ -27,17 +27,15 @@ use crate::{
 };
 use records::{BlockRow, Defines, OperationRow, Placement, Record, RegionRow, ValueRow};
 use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
 use std::{
     any::Any,
     cell::{Cell, Ref, RefCell, RefMut},
     collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tir_adt::Sym;
-use tir_egglog::{EGraph, RawValues, Read, Value as EggValue, Write};
+use tir_egglog::{Database, EGraph, RawValues, Read, Value as EggValue, Write};
 
 /// A context owns the structural IR relations in its egglog engine.
 #[derive(Clone)]
@@ -99,9 +97,24 @@ struct Inner {
     terms: Rc<Terms>,
     engine: Rc<RefCell<EGraph>>,
     next_id: Arc<AtomicU32>,
+    saturation: Arc<Mutex<Option<Saturation>>>,
     origin: Cell<Option<crate::parse::Span>>,
     keys: keys::Keys,
     constructing: Cell<Option<OpId>>,
+}
+
+#[derive(Clone, Copy)]
+struct Saturation {
+    invocation: i64,
+    root: OpId,
+}
+
+pub(crate) struct SaturationScope<'a>(&'a Mutex<Option<Saturation>>);
+
+impl Drop for SaturationScope<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
 }
 
 impl Context {
@@ -115,16 +128,52 @@ impl Context {
             .unwrap_or_else(|error| panic!("IR floating-point format: {error}"));
         op_spec::bind_native(&mut engine);
         ir_program::install_schema(engine.database_mut()).expect(stringify!(IR schema));
-        crate::passes::eqsat::generated::bind_ir_lowering_integer_attribute(
-            engine.database_mut(),
-            attribute_store::integer,
-        )
-        .expect(stringify!(typed integer attributes));
         crate::passes::eqsat::generated::install_schema(engine.database_mut())
-            .expect(stringify!(EqSat definition schema));
+            .expect(stringify!(EqSat schema));
         let keys = keys::install(&mut engine).expect(stringify!(IR entity keys));
-        let engine = Rc::new(RefCell::new(engine));
         let next_id = Arc::new(AtomicU32::new(0));
+        let saturation = Arc::new(Mutex::new(None::<Saturation>));
+        let active_invocation = saturation.clone();
+        let active_root = saturation.clone();
+        let db = engine.database_mut();
+        use crate::passes::eqsat::generated;
+        generated::bind_ir_lowering_integer_attribute(db, attribute_store::integer).unwrap();
+        generated::bind_ir_lowering_literal_attribute(db, attribute_store::literal).unwrap();
+        generated::bind_values_invocation(db, move |_, _| {
+            Some((*active_invocation.lock().ok()?)?.invocation)
+        })
+        .unwrap();
+        generated::bind_values_invocation_root(db, move |_, _| {
+            Some(generated::OperationId::from_raw(
+                (*active_root.lock().ok()?)?.root.raw(),
+            ))
+        })
+        .unwrap();
+        let op_ids = next_id.clone();
+        generated::bind_values_operation_address(db, move |ctx, epoch, site, node| {
+            Some(generated::OperationId::from_raw(keys::allocate(
+                ctx,
+                &op_ids,
+                epoch,
+                site,
+                node,
+                keys::AllocatedKind::Operation,
+            )))
+        })
+        .unwrap();
+        let result_ids = next_id.clone();
+        generated::bind_values_result_address(db, move |ctx, epoch, site, node| {
+            Some(generated::ValueId::from_raw(keys::allocate(
+                ctx,
+                &result_ids,
+                epoch,
+                site,
+                node,
+                keys::AllocatedKind::Result,
+            )))
+        })
+        .unwrap();
+        let engine = Rc::new(RefCell::new(engine));
         let terms = Rc::new(Terms::with_engine(engine.clone(), next_id.clone()));
         for schema in crate::schema::OP_SCHEMAS {
             for attribute in schema.attributes {
@@ -144,6 +193,7 @@ impl Context {
             })),
             engine,
             next_id,
+            saturation,
             terms,
             origin: Cell::new(None),
             keys,
@@ -151,13 +201,27 @@ impl Context {
         }))
     }
 
-    /// Borrow the database that owns the live IR.
-    pub fn egraph(&self) -> RefMut<'_, EGraph> {
-        self.engine()
+    /// Inspect the relations that own the live IR.
+    pub fn database(&self) -> Ref<'_, Database> {
+        Ref::map(self.0.engine.borrow(), EGraph::database)
     }
 
-    pub(crate) fn eqsat_database(&self) -> Result<tir_egglog::Database, tir_egglog::Error> {
-        Ok(self.egraph().database().clone())
+    /// Convert an unshared context into a standalone engine for Egglog experiments.
+    /// Returns `None` if another handle still shares the engine.
+    pub fn into_egraph(self) -> Option<EGraph> {
+        let Inner {
+            registry,
+            terms,
+            engine,
+            ..
+        } = Rc::into_inner(self.0)?;
+        drop(registry);
+        drop(terms);
+        Rc::into_inner(engine).map(RefCell::into_inner)
+    }
+
+    pub(crate) fn egraph(&self) -> RefMut<'_, EGraph> {
+        self.engine()
     }
 
     pub(crate) fn eqsat_database_with_tables(
@@ -169,14 +233,6 @@ impl Context {
 
     fn engine(&self) -> RefMut<'_, EGraph> {
         self.0.engine.borrow_mut()
-    }
-
-    /// Request a fresh evaluation of the structural queries after an external edit.
-    pub fn invalidate_indexes(&self) {
-        self.engine()
-            .database_mut()
-            .rebuild()
-            .expect(stringify!(IR rebuild));
     }
 
     /// A conservative revision of the database containing the subtree.
@@ -195,8 +251,18 @@ impl Context {
         (db.id(), revision)
     }
 
+    pub(crate) fn begin_eqsat(&self, root: OpId) -> SaturationScope<'_> {
+        *self.0.saturation.lock().unwrap() = Some(Saturation {
+            invocation: i64::from(self.mint()),
+            root,
+        });
+        SaturationScope(&self.0.saturation)
+    }
+
     fn mint(&self) -> u32 {
-        self.0.next_id.fetch_add(1, Ordering::Relaxed)
+        self.0
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn intern(&self, name: &str) -> Sym {
@@ -508,6 +574,13 @@ impl Context {
             .unwrap_or_else(|error| panic!("{table}: {error}"))
     }
 
+    fn stamp(&self, entity: u32) -> EggValue {
+        let mut engine = self.engine();
+        let db = engine.database_mut();
+        db.entry(self.0.keys.stamp, &[db.base(i64::from(entity))])
+            .expect(stringify!(IR entity stamp))
+    }
+
     fn put(&self, table: &str, keys: Vec<EggValue>, value: EggValue) {
         let mut engine = self.engine();
         engine
@@ -650,8 +723,37 @@ impl Context {
     pub(crate) fn op_operands(&self, op: OpId) -> crate::operation::ValueIds {
         self.indexed("Operand", &[0], &[self.int(op.raw())], &[1])
             .into_iter()
-            .map(|row| ValueId::from_number(self.integer(row[2]) as u32))
+            .map(|row| self.read_operand(row[3]))
             .collect()
+    }
+    fn read_operand(&self, class: EggValue) -> ValueId {
+        self.0
+            .keys
+            .operand
+            .decode(&self.database(), class)
+            .expect(stringify!(live operand))
+    }
+    fn intern_operand_class(&self, value: ValueId) -> EggValue {
+        let mut engine = self.engine();
+        let db = engine.database_mut();
+        let support = self
+            .0
+            .keys
+            .value
+            .lookup(db, value.number())
+            .and_then(|row| {
+                if db.base_value::<String>(row[2]) != stringify!(result) {
+                    return None;
+                }
+                let owner = u32::try_from(db.base_value::<i64>(row[3])).ok()?;
+                let operation = self.0.keys.operation.lookup(db, owner)?;
+                OperationRow::decode(db, owner, operation)?.support
+            });
+        self.0
+            .keys
+            .operand
+            .encode(db, value, support)
+            .expect(stringify!(operand class))
     }
     pub(crate) fn op_results(&self, op: OpId) -> crate::operation::ValueIds {
         self.definitions(Defines::Result(op)).collect()
@@ -688,11 +790,11 @@ impl Context {
     pub(crate) fn region_results(&self, region: RegionId) -> Vec<ValueId> {
         self.indexed("Yield", &[0], &[self.int(region.raw())], &[1])
             .into_iter()
-            .map(|row| ValueId::from_number(self.integer(row[2]) as u32))
+            .map(|row| self.read_operand(row[2]))
             .collect()
     }
     pub(crate) fn block_ops(&self, block: BlockId) -> Vec<OpId> {
-        self.members("block", block.raw(), 4)
+        self.members(stringify!(block), block.raw(), 4)
     }
     // A native container ID belongs to one block or graph. Raw IR may use
     // the same number in both spaces, in which case select the placement too.
@@ -780,9 +882,13 @@ impl Context {
             db.listed(index, &key).next().is_some()
         })
     }
+    fn operand_classes(&self, value: ValueId) -> Vec<EggValue> {
+        self.0.keys.operand.classes(&self.database(), value)
+    }
     pub fn uses_of(&self, value: ValueId) -> Vec<Use> {
-        self.indexed("Operand", &[2], &[self.int(value.number())], &[])
+        self.operand_classes(value)
             .into_iter()
+            .flat_map(|class| self.indexed(stringify!(Operand), &[3], &[class], &[]))
             .map(|r| {
                 Use::new(
                     OpId::new(self.integer(r[0]) as u32),
@@ -795,8 +901,9 @@ impl Context {
         !self.uses_of(value).is_empty()
     }
     pub fn result_uses(&self, value: ValueId) -> Vec<(RegionId, usize)> {
-        self.indexed("Yield", &[2], &[self.int(value.number())], &[])
+        self.operand_classes(value)
             .into_iter()
+            .flat_map(|class| self.indexed(stringify!(Yield), &[2], &[class], &[]))
             .map(|row| {
                 (
                     RegionId::new(self.integer(row[0]) as u32),
@@ -923,7 +1030,12 @@ impl Context {
         let handle = attribute_store::encode(self, value);
         self.put(
             "Attribute",
-            vec![self.text(kind), self.int(id), self.text(name)],
+            vec![
+                self.text(kind),
+                self.int(id),
+                self.text(name),
+                self.stamp(id),
+            ],
             handle,
         );
     }
@@ -931,7 +1043,7 @@ impl Context {
         self.indexed("Attribute", &[0, 1], &[self.text(kind), self.int(id)], &[])
             .into_iter()
             .map(|r| {
-                NamedAttribute::new(self.intern(&self.string(r[2])), self.stored_attribute(r[3]))
+                NamedAttribute::new(self.intern(&self.string(r[2])), self.stored_attribute(r[4]))
             })
             .collect()
     }
@@ -944,13 +1056,26 @@ impl Context {
     pub(crate) fn op_attr_sym(&self, op: OpId, name: Sym) -> Option<AttributeValue> {
         self.lookup(
             "Attribute",
-            ("operation", i64::from(op.raw()), self.resolve(name)),
+            RawValues(vec![
+                self.text(stringify!(operation)),
+                self.int(op.raw()),
+                self.text(self.resolve(name)),
+                self.stamp(op.raw()),
+            ]),
         )
         .map(|v| self.stored_attribute(v))
     }
     pub(crate) fn block_attr(&self, b: BlockId, name: &str) -> Option<AttributeValue> {
-        self.lookup("Attribute", ("block", i64::from(b.raw()), name))
-            .map(|v| self.stored_attribute(v))
+        self.lookup(
+            stringify!(Attribute),
+            RawValues(vec![
+                self.text(stringify!(block)),
+                self.int(b.raw()),
+                self.text(name),
+                self.stamp(b.raw()),
+            ]),
+        )
+        .map(|v| self.stored_attribute(v))
     }
     pub fn with_attr<R>(
         &self,
@@ -958,7 +1083,15 @@ impl Context {
         name: &str,
         read: impl FnOnce(&AttributeValue) -> R,
     ) -> Option<R> {
-        let id = self.lookup("Attribute", ("operation", i64::from(op.raw()), name))?;
+        let id = self.lookup(
+            stringify!(Attribute),
+            RawValues(vec![
+                self.text(stringify!(operation)),
+                self.int(op.raw()),
+                self.text(name),
+                self.stamp(op.raw()),
+            ]),
+        )?;
         let value = attribute_store::get(self, id);
         Some(read(&value))
     }
@@ -1027,6 +1160,7 @@ impl Context {
             position: -1,
             display: -1,
             location: self.0.origin.get().map_or(-1, |s| i64::from(s.0)),
+            support: None,
         }
         .write(self);
         self.set_op_operands(id, op.operands);
@@ -1067,8 +1201,12 @@ impl Context {
     pub fn set_op_operand(&self, op: OpId, index: usize, value: ValueId) {
         self.put(
             "Operand",
-            vec![self.int(op.raw()), self.int(index as i64)],
-            self.int(value.number()),
+            vec![
+                self.int(op.raw()),
+                self.int(index as i64),
+                self.stamp(op.raw()),
+            ],
+            self.intern_operand_class(value),
         );
     }
     pub fn set_op_operands(&self, op: OpId, operands: Vec<ValueId>) {
@@ -1077,7 +1215,7 @@ impl Context {
     }
     fn write_op_operands(&self, op: OpId, operands: Vec<ValueId>) {
         for row in self.indexed("Operand", &[0], &[self.int(op.raw())], &[]) {
-            self.delete("Operand", row[..2].to_vec());
+            self.delete("Operand", row[..3].to_vec());
         }
         for (slot, value) in operands.into_iter().enumerate() {
             self.set_op_operand(op, slot, value);
@@ -1144,7 +1282,7 @@ impl Context {
             Some(block) => InsertionPoint::Block {
                 block,
                 position: self
-                    .block_ops(block)
+                    .members(stringify!(block), block.raw(), 4)
                     .iter()
                     .take_while(|&&held| held != op)
                     .count(),
@@ -1165,7 +1303,7 @@ impl Context {
                 block,
                 mut position,
             } => {
-                let mut ops = self.block_ops(block);
+                let mut ops = self.members(stringify!(block), block.raw(), 4);
                 if let Some(previous) = ops.iter().position(|&held| held == op) {
                     ops.remove(previous);
                     position -= usize::from(previous < position);
@@ -1203,7 +1341,7 @@ impl Context {
             self.put(
                 "Yield",
                 vec![self.int(region.raw()), self.int(slot as i64)],
-                self.int(value.number()),
+                self.intern_operand_class(value),
             );
         }
         if let Some(owner) = self.region_parent_op(region) {
@@ -1213,7 +1351,7 @@ impl Context {
     // The entry has adopted the graph ports. Any remaining graph operations are dead.
     pub(crate) fn finish_region_as_cfg(&self, region: RegionId) {
         self.set_region_results(region, Vec::new());
-        for op in self.region_ops(region) {
+        for op in self.members(stringify!(graph), region.raw(), 5) {
             self.remove_operation(op);
         }
         self.edit_record::<RegionRow>(region.raw(), |row| row.mode = "cfg".into());

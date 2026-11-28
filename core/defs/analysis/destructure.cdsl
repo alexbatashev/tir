@@ -5,6 +5,7 @@ use analysis::cfg::output_table;
 use ir::types::ValueId;
 use ir::{Arm, Binding, Control, Operand, Operation, Region, TypeCtor, TypeTerm, Value, Yield};
 use ir::scope::{CyclePath, DependsOn, ReaderAt, cycles, dependencies, readers};
+use values::{Expr, Node};
 
 pub let RecoveryRegion: Relation<Int>;
 pub let GraphPathLength: Relation<(Int, OperationId, Int)>;
@@ -50,7 +51,7 @@ pub let recover = memo |root: OperationId| {
     let dependency_paths: List<Rule> = {
         let member<r, node, kind, pos, display, loc>: Rule((
                 RecoveryRegion(r),
-                Operation(node, kind, "graph", r, pos, display, loc)
+                Operation(node, kind, "graph", r, pos, display, loc, Node::Anchor(node))
             ) -> GraphPathLength(r, node, 0));
         let dependency<r, consumer, producer, d>: Rule((DependsOn(r, consumer, producer), GraphPathLength(r, producer, d), !CyclePath(r, consumer, consumer)) -> GraphPathLength(r, consumer, (d + 1)));
         List(member, dependency)
@@ -62,33 +63,33 @@ pub let recover = memo |root: OperationId| {
     };
 
     let live_result_bindings = {
-        let function_yield<r, mode, entry, slot, val>: Rule((
+        let function_yield<r, mode, entry, slot, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
                 Region(r, mode, arg(0), 0, entry),
-                Yield(r, slot, val)
+                Yield(r, slot, Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))
             ) -> GraphLiveYield(r, slot, "yield"));
-        let cfg_read<r, block, layout, reader, kind, pos, display, loc, slot, val>: Rule((
+        let cfg_read<r, block, layout, reader, kind, pos, display, loc, slot, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
                 RecoveryRegion(r), Block(block, r, layout),
-                Operation(reader, kind, "block", block, pos, display, loc),
-                Operand(reader, slot, val), !GraphControlOp(reader)
+                Operation(reader, kind, "block", block, pos, display, loc, Node::Anchor(reader)),
+                Operand(reader, slot, Node::Anchor(reader), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), !GraphControlOp(reader)
             ) -> GraphStrictInput(reader, slot));
         let cfg_control<r, block, layout, node, kind, pos, display, loc, gamma, sel, theta, body, pred, polarity>: Rule((
                 RecoveryRegion(r), Block(block, r, layout),
-                Operation(node, kind, "block", block, pos, display, loc),
+                Operation(node, kind, "block", block, pos, display, loc, Node::Anchor(node)),
                 Control(node, gamma, sel, theta, body, pred, polarity)
             ) -> GraphActiveControl(node));
-        let result<node, val, ty, slot, declared>: Rule((GraphNeededValue(val), Value(val, ty, "result", node, slot, declared)) -> GraphNeededResult(node, slot));
-        let operands<r, node, d, result, operand, val>: Rule((GraphDepth(r, node, d), GraphNeededResult(node, result), Operand(node, operand, val), !GraphControlOp(node)) -> GraphStrictInput(node, operand));
+        let result<node, val, ty, slot, declared, result_stamp_0>: Rule((GraphNeededValue(val), Value(val, ty, "result", node, slot, declared, result_stamp_0)) -> GraphNeededResult(node, slot));
+        let operands<r, node, d, result, operand, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((GraphDepth(r, node, d), GraphNeededResult(node, result), Operand(node, operand, Node::Anchor(node), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), !GraphControlOp(node)) -> GraphStrictInput(node, operand));
         let graph_control<r, node, d, slot, gamma, sel, theta, body, pred, polarity>: Rule((GraphDepth(r, node, d), GraphNeededResult(node, slot), Control(node, gamma, sel, theta, body, pred, polarity)) -> GraphActiveControl(node));
         let selector<node, sel, theta, body, pred, polarity>: Rule((GraphActiveControl(node), Control(node, true, sel, theta, body, pred, polarity)) -> GraphStrictInput(node, sel));
-        let port<r, port, val, ty, declared>: Rule((RecoveryRegion(r), GraphNeededValue(val), Value(val, ty, "region", r, port, declared)) -> GraphNeededPort(r, port));
+        let port<r, port, val, ty, declared, result_stamp_0>: Rule((RecoveryRegion(r), GraphNeededValue(val), Value(val, ty, "region", r, port, declared, result_stamp_0)) -> GraphNeededPort(r, port));
         let theta_init<node, gamma, sel, body, pred, polarity, port, slot>: Rule((
                 GraphActiveControl(node), Control(node, gamma, sel, true, body, pred, polarity),
                 GraphNeededPort(body, port), Binding(body, "entry", port, slot)
             ) -> GraphStrictInput(node, slot));
-        let strict_operand<node, slot, val>: Rule((GraphStrictInput(node, slot), Operand(node, slot, val)) -> GraphNeededValue(val));
-        let gamma_init<node, default, key, arm, port, slot, val>: Rule((
+        let strict_operand<node, slot, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((GraphStrictInput(node, slot), Operand(node, slot, Node::Anchor(node), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))) -> GraphNeededValue(val));
+        let gamma_init<node, default, key, arm, port, slot, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
                 GraphActiveControl(node), Arm(node, default, key, arm),
-                GraphNeededPort(arm, port), Binding(arm, "entry", port, slot), Operand(node, slot, val)
+                GraphNeededPort(arm, port), Binding(arm, "entry", port, slot), Operand(node, slot, Node::Anchor(node), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))
             ) -> GraphNeededValue(val));
         let arm<node, slot, body, default, key, index>: Rule((
                 GraphActiveControl(node), GraphNeededResult(node, slot),
@@ -103,7 +104,7 @@ pub let recover = memo |root: OperationId| {
                 GraphActiveControl(node), GraphNeededResult(node, slot), Control(node, gamma, sel, true, body, pred, polarity),
                 Binding(body, "exit", slot, index)
             ) -> GraphLiveYield(body, index, "exit"));
-        let yield_value<r, slot, part, val>: Rule((GraphLiveYield(r, slot, part), Yield(r, slot, val)) -> GraphNeededValue(val));
+        let yield_value<r, slot, part, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((GraphLiveYield(r, slot, part), Yield(r, slot, Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))) -> GraphNeededValue(val));
         {
             rules: List(function_yield, cfg_read, cfg_control, result, operands, graph_control, selector, port, theta_init, strict_operand, gamma_init, arm, predicate, feedback, exit, yield_value),
             GraphNeededPort: output_table(port, 0),
@@ -112,25 +113,25 @@ pub let recover = memo |root: OperationId| {
     };
 
     let graph_demand_producer: List<Rule> = {
-        let yielded<r, slot, part, val, ty, producer, output, declared, d>: Rule((
-                GraphLiveYield(r, slot, part), Yield(r, slot, val),
-                Value(val, ty, "result", producer, output, declared), GraphDepth(r, producer, d)
+        let yielded<r, slot, part, val, ty, producer, output, declared, d, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
+                GraphLiveYield(r, slot, part), Yield(r, slot, Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(val, ty, "result", producer, output, declared, result_stamp_0), GraphDepth(r, producer, d)
             ) -> (GraphDemand(r, producer, part), GraphDemand(r, producer, "yield")));
-        let operand<r, member, part, reader, operand, val, ty, producer, slot, declared, d>: Rule((
+        let operand<r, member, part, reader, operand, val, ty, producer, slot, declared, d, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphDemand(r, member, part), ReaderAt(reader, r, member),
-                GraphStrictInput(reader, operand), Operand(reader, operand, val),
-                Value(val, ty, "result", producer, slot, declared), GraphDepth(r, producer, d)
+                GraphStrictInput(reader, operand), Operand(reader, operand, Node::Anchor(reader), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(val, ty, "result", producer, slot, declared, result_stamp_0), GraphDepth(r, producer, d)
             ) -> GraphDemand(r, producer, part));
-        let forwarded<r, member, part, reader, arm, default, key, port, operand, val, ty, producer, slot, declared, d>: Rule((
+        let forwarded<r, member, part, reader, arm, default, key, port, operand, val, ty, producer, slot, declared, d, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphDemand(r, member, part), ReaderAt(reader, r, member),
                 Arm(reader, default, key, arm), GraphNeededPort(arm, port),
-                Binding(arm, "entry", port, operand), Operand(reader, operand, val),
-                Value(val, ty, "result", producer, slot, declared), GraphDepth(r, producer, d)
+                Binding(arm, "entry", port, operand), Operand(reader, operand, Node::Anchor(reader), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(val, ty, "result", producer, slot, declared, result_stamp_0), GraphDepth(r, producer, d)
             ) -> GraphDemand(r, producer, part));
-        let nested_yield<r, member, part, reader, child, mode, regslot, entry, index, yield_part, val, ty, producer, slot, declared, d>: Rule((
+        let nested_yield<r, member, part, reader, child, mode, regslot, entry, index, yield_part, val, ty, producer, slot, declared, d, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphDemand(r, member, part), ReaderAt(reader, r, member),
                 Region(child, mode, reader, regslot, entry), GraphLiveYield(child, index, yield_part),
-                Yield(child, index, val), Value(val, ty, "result", producer, slot, declared),
+                Yield(child, index, Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), Value(val, ty, "result", producer, slot, declared, result_stamp_0),
                 GraphDepth(r, producer, d)
             ) -> GraphDemand(r, producer, part));
         List(yielded, operand, forwarded, nested_yield)
@@ -139,26 +140,26 @@ pub let recover = memo |root: OperationId| {
     let deferred_ops: List<Rule> = {
         let read<r, node, d, pos, display, loc>: Rule((
                 GraphDepth(r, node, d),
-                Operation(node, dialects::ptr::load.kind, "graph", r, pos, display, loc)
+                Operation(node, dialects::ptr::load.kind, "graph", r, pos, display, loc, Node::Anchor(node))
             ) -> DeferredGraphOp(r, node));
         let call<r, node, d, pos, display, loc>: Rule((
                 GraphDepth(r, node, d),
-                Operation(node, dialects::func::call.kind, "graph", r, pos, display, loc)
+                Operation(node, dialects::func::call.kind, "graph", r, pos, display, loc, Node::Anchor(node))
             ) -> DeferredGraphOp(r, node));
         let loop_node<r, node, d, flag, sel, body, pred, polarity>: Rule((GraphDepth(r, node, d), Control(node, flag, sel, true, body, pred, polarity)) -> (DeferredGraphOp(r, node), ThetaGraph(r, body, node)));
-        let gamma_yield<r, node, d, default, key, arm, slot, val, ty, home, producer, output, declared>: Rule((
+        let gamma_yield<r, node, d, default, key, arm, slot, val, ty, home, producer, output, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphDepth(r, node, d), Arm(node, default, key, arm),
-                GraphLiveYield(arm, slot, "yield"), Yield(arm, slot, val),
-                Value(val, ty, "result", producer, output, declared), DeferredGraphOp(home, producer)
+                GraphLiveYield(arm, slot, "yield"), Yield(arm, slot, Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(val, ty, "result", producer, output, declared, result_stamp_0), DeferredGraphOp(home, producer)
             ) -> (DeferredGraphOp(r, node), GraphReplayOp(r, node)));
-        let gamma_selector<r, node, d, sel, theta, body, pred, polarity, val, ty, home, producer, output, declared>: Rule((
+        let gamma_selector<r, node, d, sel, theta, body, pred, polarity, val, ty, home, producer, output, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphDepth(r, node, d), Control(node, true, sel, theta, body, pred, polarity),
-                Operand(node, sel, val), Value(val, ty, "result", producer, output, declared),
+                Operand(node, sel, Node::Anchor(node), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), Value(val, ty, "result", producer, output, declared, result_stamp_0),
                 DeferredGraphOp(home, producer)
             ) -> (DeferredGraphOp(r, node), GraphReplayOp(r, node)));
-        let dependent<r, node, d, operand, value, ty, home, producer, slot, declared>: Rule((
-                GraphDepth(r, node, d), GraphStrictInput(node, operand), Operand(node, operand, value),
-                Value(value, ty, "result", producer, slot, declared), DeferredGraphOp(home, producer)
+        let dependent<r, node, d, operand, value, ty, home, producer, slot, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
+                GraphDepth(r, node, d), GraphStrictInput(node, operand), Operand(node, operand, Node::Anchor(node), Expr::At(value, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(value, ty, "result", producer, slot, declared, result_stamp_0), DeferredGraphOp(home, producer)
             ) -> DeferredGraphOp(r, node));
         List(read, call, loop_node, gamma_yield, gamma_selector, dependent)
     };
@@ -169,26 +170,26 @@ pub let recover = memo |root: OperationId| {
     };
 
     let deferred_reads: List<Rule> = {
-        let read<home, producer, site, reader, operand, value, ty, slot, declared, part>: Rule((
+        let read<home, producer, site, reader, operand, value, ty, slot, declared, part, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphDemand(site, reader, part), part != "yield",
-                GraphStrictInput(reader, operand), Operand(reader, operand, value),
-                Value(value, ty, "result", producer, slot, declared),
+                GraphStrictInput(reader, operand), Operand(reader, operand, Node::Anchor(reader), Expr::At(value, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(value, ty, "result", producer, slot, declared, result_stamp_0),
                 DeferredGraphOp(home, producer), !DeferredGraphOp(site, reader)
             ) -> DeferredRead(home, producer, site, part));
-        let region_read<home, producer, site, reader, operand, value, ty, slot, declared>: Rule((
+        let region_read<home, producer, site, reader, operand, value, ty, slot, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphDemand(site, reader, "yield"), !ThetaBody(site),
-                GraphStrictInput(reader, operand), Operand(reader, operand, value),
-                Value(value, ty, "result", producer, slot, declared),
+                GraphStrictInput(reader, operand), Operand(reader, operand, Node::Anchor(reader), Expr::At(value, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(value, ty, "result", producer, slot, declared, result_stamp_0),
                 DeferredGraphOp(home, producer), !DeferredGraphOp(site, reader)
             ) -> DeferredRead(home, producer, site, "yield"));
-        let yielded<home, producer, site, index, part, value, ty, slot, declared>: Rule((
-                GraphLiveYield(site, index, part), Yield(site, index, value),
-                Value(value, ty, "result", producer, slot, declared), DeferredGraphOp(home, producer)
+        let yielded<home, producer, site, index, part, value, ty, slot, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
+                GraphLiveYield(site, index, part), Yield(site, index, Expr::At(value, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(value, ty, "result", producer, slot, declared, result_stamp_0), DeferredGraphOp(home, producer)
             ) -> DeferredRead(home, producer, site, part));
-        let dependent<home, reader_home, producer, site, reader, operand, value, ty, slot, declared, part>: Rule((
+        let dependent<home, reader_home, producer, site, reader, operand, value, ty, slot, declared, part, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 DeferredRead(reader_home, reader, site, part), GraphStrictInput(reader, operand),
-                Operand(reader, operand, value),
-                Value(value, ty, "result", producer, slot, declared), DeferredGraphOp(home, producer)
+                Operand(reader, operand, Node::Anchor(reader), Expr::At(value, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(value, ty, "result", producer, slot, declared, result_stamp_0), DeferredGraphOp(home, producer)
             ) -> DeferredRead(home, producer, site, part));
         List(read, region_read, yielded, dependent)
     };
@@ -198,10 +199,10 @@ pub let recover = memo |root: OperationId| {
         let feedback<home, node, site, loop>: Rule((DeferredRead(home, node, site, "feedback"), ThetaGraph(home, site, loop)) -> (FeedbackOwner(home, node, site), FeedbackCapture(home, node)));
         let local_yield<home, node>: Rule(DeferredRead(home, node, home, "yield") -> EagerGraphRead(home, node));
         let local_header<home, node>: Rule(DeferredRead(home, node, home, "head") -> EagerGraphRead(home, node));
-        let arm_input<home, node, gamma, default, key, arm, port, slot, val, ty, result, declared>: Rule((
+        let arm_input<home, node, gamma, default, key, arm, port, slot, val, ty, result, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphActiveControl(gamma), Arm(gamma, default, key, arm),
-                GraphNeededPort(arm, port), Binding(arm, "entry", port, slot), Operand(gamma, slot, val),
-                Value(val, ty, "result", node, result, declared), DeferredGraphOp(home, node)
+                GraphNeededPort(arm, port), Binding(arm, "entry", port, slot), Operand(gamma, slot, Node::Anchor(gamma), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(val, ty, "result", node, result, declared, result_stamp_0), DeferredGraphOp(home, node)
             ) -> DeferredArmInput(home, node));
         List(captured, feedback, local_yield, local_header, arm_input)
     };
@@ -210,8 +211,8 @@ pub let recover = memo |root: OperationId| {
         let no_cut<home, node>: Rule((CapturedGraphOp(home, node), !EagerGraphRead(home, node), !FeedbackCapture(home, node)) -> UnsupportedGraphCapture(node));
         let other_phase<home, node, site, other, part>: Rule((FeedbackOwner(home, node, site), DeferredRead(home, node, other, part), part != "feedback") -> UnsupportedGraphCapture(node));
         let different<home, node, site, other>: Rule((FeedbackOwner(home, node, site), DeferredRead(home, node, other, "feedback"), site != other) -> UnsupportedGraphCapture(node));
-        let value_type<home, node, site, value, ty, slot, declared, ctor, args, dialect, name, decl, default>: Rule((
-                FeedbackOwner(home, node, site), GraphNeededResult(node, slot), Value(value, ty, "result", node, slot, declared),
+        let value_type<home, node, site, value, ty, slot, declared, ctor, args, dialect, name, decl, default, result_stamp_0>: Rule((
+                FeedbackOwner(home, node, site), GraphNeededResult(node, slot), Value(value, ty, "result", node, slot, declared, result_stamp_0),
                 TypeTerm(ty, ctor, args), TypeCtor(ctor, dialect, name, decl, default),
                 !TypeCtor(ctor, "builtin", "i", decl, default)
             ) -> UnsupportedGraphCapture(node));
@@ -220,9 +221,9 @@ pub let recover = memo |root: OperationId| {
                 FeedbackOwner(home, node, site), FeedbackOwner(home, replay, site),
                 DependsOn(home, node, replay), GraphReplayOp(home, replay), !GraphReplayOp(home, node)
             ) -> UnsupportedGraphCapture(node));
-        let state_input<home, node, site, reader, slot, value, ty, def, owner, vslot, declared>: Rule((
+        let state_input<home, node, site, reader, slot, value, ty, def, owner, vslot, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 FeedbackOwner(home, node, site), ReaderAt(reader, home, node),
-                Operand(reader, slot, value), Value(value, ty, def, owner, vslot, declared),
+                Operand(reader, slot, Node::Anchor(reader), Expr::At(value, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), Value(value, ty, def, owner, vslot, declared, result_stamp_0),
                 StateTypeId(ty)
             ) -> UnsupportedGraphCapture(node));
         {
@@ -257,9 +258,9 @@ pub let recover = memo |root: OperationId| {
         let shared<r, node, d>: Rule((GraphDepth(r, node, d), GraphDemand(r, node, "feedback"), GraphDemand(r, node, "exit"), !DelayedGraphOp(node)) -> GraphExecution(r, "head", d, node));
         let feedback<r, node, d>: Rule((GraphDepth(r, node, d), GraphDemand(r, node, "feedback"), !GraphDemand(r, node, "head"), !GraphDemand(r, node, "exit"), !DelayedGraphOp(node)) -> GraphExecution(r, "feedback", d, node));
         let exit<r, node, d>: Rule((GraphDepth(r, node, d), GraphDemand(r, node, "exit"), !GraphDemand(r, node, "head"), !GraphDemand(r, node, "feedback"), !DelayedGraphOp(node)) -> GraphExecution(r, "exit", d, node));
-        let undemanded<r, node, d, v, ty, slot, declared>: Rule((
+        let undemanded<r, node, d, v, ty, slot, declared, result_stamp_0>: Rule((
                 GraphDepth(r, node, d), !GraphDemand(r, node, "yield"),
-                Value(v, ty, "result", node, slot, declared), StateTypeId(ty)
+                Value(v, ty, "result", node, slot, declared, result_stamp_0), StateTypeId(ty)
             ) -> UndemandedGraphEffect(node));
         {
             rules: List(yielded, header, shared, feedback, exit, undemanded),
@@ -269,47 +270,47 @@ pub let recover = memo |root: OperationId| {
     };
 
     let local_state: List<Rule> = {
-        let result<r, part, d, member, node, v, ty, slot, declared>: Rule((
+        let result<r, part, d, member, node, v, ty, slot, declared, result_stamp_0>: Rule((
                 GraphExecution(r, part, d, member), ReaderAt(node, r, member),
-                Value(v, ty, "result", node, slot, declared), StateTypeId(ty)
+                Value(v, ty, "result", node, slot, declared, result_stamp_0), StateTypeId(ty)
             ) -> GraphLocalState(r, part, v));
-        let nested_port<r, part, d, member, owner, body, mode, regslot, entry, v, ty, slot, declared>: Rule((
+        let nested_port<r, part, d, member, owner, body, mode, regslot, entry, v, ty, slot, declared, result_stamp_0>: Rule((
                 GraphExecution(r, part, d, member), ReaderAt(owner, r, member),
                 Region(body, mode, owner, regslot, entry),
-                Value(v, ty, "region", body, slot, declared), StateTypeId(ty)
+                Value(v, ty, "region", body, slot, declared, result_stamp_0), StateTypeId(ty)
             ) -> GraphLocalState(r, part, v));
-        let nested_block_arg<r, part, d, member, owner, body, mode, regslot, entry, block, layout, v, ty, slot, declared>: Rule((
+        let nested_block_arg<r, part, d, member, owner, body, mode, regslot, entry, block, layout, v, ty, slot, declared, result_stamp_0>: Rule((
                 GraphExecution(r, part, d, member), ReaderAt(owner, r, member),
                 Region(body, mode, owner, regslot, entry), Block(block, body, layout),
-                Value(v, ty, "block", block, slot, declared), StateTypeId(ty)
+                Value(v, ty, "block", block, slot, declared, result_stamp_0), StateTypeId(ty)
             ) -> GraphLocalState(r, part, v));
         List(result, nested_port, nested_block_arg)
     };
 
     let live_in_state = {
-        let read<r, part, d, member, reader, slot, v, ty, definition, owner, port, declared>: Rule((
+        let read<r, part, d, member, reader, slot, v, ty, definition, owner, port, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphExecution(r, part, d, member), part != "head", part != "yield",
-                ReaderAt(reader, r, member), GraphStrictInput(reader, slot), Operand(reader, slot, v),
-                Value(v, ty, definition, owner, port, declared), StateTypeId(ty),
+                ReaderAt(reader, r, member), GraphStrictInput(reader, slot), Operand(reader, slot, Node::Anchor(reader), Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(v, ty, definition, owner, port, declared, result_stamp_0), StateTypeId(ty),
                 !GraphLocalState(r, part, v)
             ) -> GraphLiveInState(r, part, v));
-        let forwarded<r, part, d, member, reader, arm, default, key, port, slot, v, ty, definition, owner, value_slot, declared>: Rule((
+        let forwarded<r, part, d, member, reader, arm, default, key, port, slot, v, ty, definition, owner, value_slot, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphExecution(r, part, d, member), part != "head", part != "yield",
                 ReaderAt(reader, r, member), Arm(reader, default, key, arm),
-                GraphNeededPort(arm, port), Binding(arm, "entry", port, slot), Operand(reader, slot, v),
-                Value(v, ty, definition, owner, value_slot, declared), StateTypeId(ty),
+                GraphNeededPort(arm, port), Binding(arm, "entry", port, slot), Operand(reader, slot, Node::Anchor(reader), Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(v, ty, definition, owner, value_slot, declared, result_stamp_0), StateTypeId(ty),
                 !GraphLocalState(r, part, v)
             ) -> GraphLiveInState(r, part, v));
-        let nested_yield<r, part, d, member, reader, body, mode, regslot, entry, slot, yield_part, v, ty, definition, owner, port, declared>: Rule((
+        let nested_yield<r, part, d, member, reader, body, mode, regslot, entry, slot, yield_part, v, ty, definition, owner, port, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphExecution(r, part, d, member), part != "head", part != "yield",
                 ReaderAt(reader, r, member), Region(body, mode, reader, regslot, entry),
-                GraphLiveYield(body, slot, yield_part), Yield(body, slot, v), Value(v, ty, definition, owner, port, declared),
+                GraphLiveYield(body, slot, yield_part), Yield(body, slot, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), Value(v, ty, definition, owner, port, declared, result_stamp_0),
                 StateTypeId(ty), !GraphLocalState(r, part, v)
             ) -> GraphLiveInState(r, part, v));
-        let outgoing<r, part, d, member, slot, v, ty, definition, owner, value_slot, declared>: Rule((
+        let outgoing<r, part, d, member, slot, v, ty, definition, owner, value_slot, declared, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
                 GraphExecution(r, part, d, member), part != "head", part != "yield",
-                GraphLiveYield(r, slot, part), Yield(r, slot, v),
-                Value(v, ty, definition, owner, value_slot, declared), StateTypeId(ty),
+                GraphLiveYield(r, slot, part), Yield(r, slot, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+                Value(v, ty, definition, owner, value_slot, declared, result_stamp_0), StateTypeId(ty),
                 !GraphLocalState(r, part, v)
             ) -> GraphLiveInState(r, part, v));
         {

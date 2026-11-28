@@ -17,7 +17,6 @@ let Operation: Relation<{
     display: Int,
     location: Int,
 }>;
-let Operand: Table<(OperationId, Int), ValueId, Merge::Unique>;
 let Value: Relation<(ValueId, Int, String, Int, Int, Int)>;
 let TypeTerm: Relation<(Int, Int, Int)>;
 let TypeCtor: Relation<(Int, String, String, Int, Int)>;

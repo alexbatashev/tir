@@ -325,7 +325,7 @@ pub trait Pass: Send {
     }
 
     /// Run on `op`, selecting relevant operation IDs through egglog queries on
-    /// [`Context::egraph`] rather than traversing the operation graph.
+    /// the IR database rather than traversing the operation graph.
     fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError>;
 }
 

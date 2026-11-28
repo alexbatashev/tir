@@ -7,6 +7,7 @@
 use std::core::*;
 use std::int::less;
 use ir::integer_width;
+use values::{Expr, Node};
 
 pub enum Reg {
     Orig(Int),
@@ -217,31 +218,31 @@ pub let OutEraseBlock: Relation<Int>;
 
 // ── Phase 1: Target regions, terminators, loops, branches ────────────────────
 let phase_targets = || -> Schedule {
-    let func_reg<r, owner, entry, p, h, pos, d, loc>: Rule((CfgRegion(r, owner, entry), Operation(owner, dialects::func::func.kind, p, h, pos, d, loc)) -> TargetRegion(r, owner, entry));
-    let for_reg<outer, for_op, body, entry, blk, pos, d, loc, o, e>: Rule((TargetRegion(outer, o, e), OrderedForInRegion(outer, for_op, body), CfgRegion(body, for_op, entry), Operation(for_op, dialects::scf::ordered_for.kind, "block", blk, pos, d, loc))
+    let func_reg<r, owner, entry, p, h, pos, d, loc>: Rule((CfgRegion(r, owner, entry), Operation(owner, dialects::func::func.kind, p, h, pos, d, loc, Node::Anchor(owner))) -> TargetRegion(r, owner, entry));
+    let for_reg<outer, for_op, body, entry, blk, pos, d, loc, o, e>: Rule((TargetRegion(outer, o, e), OrderedForInRegion(outer, for_op, body), CfgRegion(body, for_op, entry), Operation(for_op, dialects::scf::ordered_for.kind, "block", blk, pos, d, loc, Node::Anchor(for_op)))
         -> (TargetRegion(body, for_op, entry), IsForBody(body), IsForOp(for_op), ForOpInfo(outer, blk, for_op, pos, body, entry)));
-    let for_res<outer, blk, for_op, pos, body, entry, v, ty, slot, decl>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), Value(v, ty, "result", for_op, slot, decl)) -> ForOrigRes(outer, for_op, slot, v));
+    let for_res<outer, blk, for_op, pos, body, entry, v, ty, slot, decl, result_stamp_0>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), Value(v, ty, "result", for_op, slot, decl, result_stamp_0)) -> ForOrigRes(outer, for_op, slot, v));
     let tail_loop<r, h, latch, exit, be, ee>: Rule(TailLoop(r, h, latch, exit, be, ee) -> (IsTailLoop(r, h), IsTailLatch(r, h, latch)));
-    let term_br<r, o, e, b, node, pos, d, loc>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(node, dialects::cfg::br.kind, "block", b, pos, d, loc)) -> (BlockTerm(r, b, node, dialects::cfg::br.kind), BlockIsBr(r, b), TermOp(node)));
-    let term_cond<r, o, e, b, node, pos, d, loc>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(node, dialects::cfg::cond_br.kind, "block", b, pos, d, loc)) -> (BlockTerm(r, b, node, dialects::cfg::cond_br.kind), TermOp(node)));
-    let term_sw<r, o, e, b, node, pos, d, loc>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(node, dialects::cfg::r#switch.kind, "block", b, pos, d, loc)) -> (BlockTerm(r, b, node, dialects::cfg::r#switch.kind), TermOp(node)));
+    let term_br<r, o, e, b, node, pos, d, loc>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(node, dialects::cfg::br.kind, "block", b, pos, d, loc, Node::Anchor(node))) -> (BlockTerm(r, b, node, dialects::cfg::br.kind), BlockIsBr(r, b), TermOp(node)));
+    let term_cond<r, o, e, b, node, pos, d, loc>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(node, dialects::cfg::cond_br.kind, "block", b, pos, d, loc, Node::Anchor(node))) -> (BlockTerm(r, b, node, dialects::cfg::cond_br.kind), TermOp(node)));
+    let term_sw<r, o, e, b, node, pos, d, loc>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(node, dialects::cfg::r#switch.kind, "block", b, pos, d, loc, Node::Anchor(node))) -> (BlockTerm(r, b, node, dialects::cfg::r#switch.kind), TermOp(node)));
     let term_ret<r, o, e, b, node, kind>: Rule((TargetRegion(r, o, e), CfgReachableExit(r, b, node, kind)) -> (BlockTerm(r, b, node, kind), TermOp(node)));
-    let live_assign<r, o, e, src, edge, param, arg, dst, ty, slot, decl>: Rule((TargetRegion(r, o, e), EdgeAssign(r, src, edge, param, arg), Value(param, ty, "block", dst, slot, decl), !DeadBlockArg(r, dst, slot, param))
+    let live_assign<r, o, e, src, edge, param, arg, dst, ty, slot, decl, result_stamp_0>: Rule((TargetRegion(r, o, e), EdgeAssign(r, src, edge, param, arg), Value(param, ty, "block", dst, slot, decl, result_stamp_0), !DeadBlockArg(r, dst, slot, param))
         -> (LiveEdgeAssign(r, src, edge, param, arg), IsLiveParam(r, param), BlockEdgeWrites(r, src, edge, param)));
     let loop_node_nat<r, o, e, s, h>: Rule((TargetRegion(r, o, e), DagNode(r, s, h), NatLoopHeader(r, h), h != s) -> IsLoopDagNode(r, s, h));
     let loop_node_irred<r, o, e, s, rep>: Rule((TargetRegion(r, o, e), IrredLoop(r, s, rep)) -> IsLoopDagNode(r, s, rep));
-    let const_bit_bool_f<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl>: Rule((Value(v, ty, "result", node, 0, decl), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc), Attribute("operation", node, "value", attr), eqsat::eqsat_attr_bool(attr) == false) -> OrigConstBit(v, 0));
-    let const_bit_bool_t<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl>: Rule((Value(v, ty, "result", node, 0, decl), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc), Attribute("operation", node, "value", attr), eqsat::eqsat_attr_bool(attr) == true) -> OrigConstBit(v, 1));
-    let const_bit_int_0<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl>: Rule((Value(v, ty, "result", node, 0, decl), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc), Attribute("operation", node, "value", attr), eqsat::eqsat_shift_amount(eqsat::eqsat_attr_int(attr)) == 0) -> OrigConstBit(v, 0));
-    let const_bit_int_1<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl>: Rule((Value(v, ty, "result", node, 0, decl), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc), Attribute("operation", node, "value", attr), eqsat::eqsat_shift_amount(eqsat::eqsat_attr_int(attr)) == 1) -> OrigConstBit(v, 1));
-    let const_bit_int_m1<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl>: Rule((Value(v, ty, "result", node, 0, decl), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc), Attribute("operation", node, "value", attr), eqsat::eqsat_shift_amount(eqsat::eqsat_attr_int(attr)) == (0 - 1)) -> OrigConstBit(v, 1));
+    let const_bit_bool_f<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl, result_stamp_0>: Rule((Value(v, ty, "result", node, 0, decl, result_stamp_0), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc, Node::Anchor(node)), Attribute("operation", node, "value", Node::Anchor(node), attr), eqsat::eqsat_attr_bool(attr) == false) -> OrigConstBit(v, 0));
+    let const_bit_bool_t<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl, result_stamp_0>: Rule((Value(v, ty, "result", node, 0, decl, result_stamp_0), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc, Node::Anchor(node)), Attribute("operation", node, "value", Node::Anchor(node), attr), eqsat::eqsat_attr_bool(attr) == true) -> OrigConstBit(v, 1));
+    let const_bit_int_0<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl, result_stamp_0>: Rule((Value(v, ty, "result", node, 0, decl, result_stamp_0), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc, Node::Anchor(node)), Attribute("operation", node, "value", Node::Anchor(node), attr), eqsat::eqsat_shift_amount(eqsat::eqsat_attr_int(attr)) == 0) -> OrigConstBit(v, 0));
+    let const_bit_int_1<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl, result_stamp_0>: Rule((Value(v, ty, "result", node, 0, decl, result_stamp_0), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc, Node::Anchor(node)), Attribute("operation", node, "value", Node::Anchor(node), attr), eqsat::eqsat_shift_amount(eqsat::eqsat_attr_int(attr)) == 1) -> OrigConstBit(v, 1));
+    let const_bit_int_m1<v, ty, ctor, args, node, p, h, pos, d, loc, attr, decl, result_stamp_0>: Rule((Value(v, ty, "result", node, 0, decl, result_stamp_0), TypeTerm(ty, ctor, args), integer_width(args) == 1, Operation(node, dialects::builtin::constant.kind, p, h, pos, d, loc, Node::Anchor(node)), Attribute("operation", node, "value", Node::Anchor(node), attr), eqsat::eqsat_shift_amount(eqsat::eqsat_attr_int(attr)) == (0 - 1)) -> OrigConstBit(v, 1));
     Schedule::Saturate(List(func_reg, for_reg, for_res, tail_loop, term_br, term_cond, term_sw, term_ret,
         live_assign, loop_node_nat, loop_node_irred, const_bit_bool_f, const_bit_bool_t,
         const_bit_int_0, const_bit_int_1, const_bit_int_m1))
 };
 
 let phase_active = || -> Schedule {
-    let term_opnd<r, b, term, kind, sl, arg>: Rule((BlockTerm(r, b, term, kind), Operand(term, sl, arg)) -> TermOperand(r, b, arg));
+    let term_opnd<r, b, term, kind, sl, arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((BlockTerm(r, b, term, kind), Operand(term, sl, Node::Anchor(term), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))) -> TermOperand(r, b, arg));
     let sese_active<r, o, e, s, h>: Rule((TargetRegion(r, o, e), SeseBranch(r, s, h), !IsTailLatch(r, s, h)) -> ActiveSese(r, s, h));
     let hammock_active<r, o, e, s, h>: Rule((TargetRegion(r, o, e), TopHammock(r, s, h), !IsTailLatch(r, s, h)) -> ActiveHammock(r, s, h));
     Schedule::Once(List(term_opnd, sese_active, hammock_active))
@@ -254,10 +255,10 @@ let phase_ord_seed1 = || -> Schedule {
     let gmem_irr<r, o, e, s, m, rep>: Rule((TargetRegion(r, o, e), IrredScc(r, s, m, rep)) -> OrdItem("gmem", r, s, rep, m, m));
     let gmem_ham<r, s, h, m, rank>: Rule((ActiveHammock(r, s, h), HammockMember(r, s, h, m), DagTopoRank(r, s, m, rank))
         -> OrdItem("gmem", r, s, h, ((rank * 4294967296) + m), m));
-    let mem_op<r, o, e, b, oid, c, k, pos, d, loc>: Rule((TargetRegion(r, o, e), UnthreadedMemOp(r, b, oid, c), Operation(oid, k, "block", b, pos, d, loc))
+    let mem_op<r, o, e, b, oid, c, k, pos, d, loc>: Rule((TargetRegion(r, o, e), UnthreadedMemOp(r, b, oid, c), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)))
         -> (OrdItem("mem", r, b, c, ((pos * 4294967296) + oid), oid), BlockHasMemOp(r, b, c)));
     let for_chain<outer, blk, for_op, pos, body, entry, c>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), UnthreadedMemOp(outer, blk, for_op, c)) -> OrdItem("for_ch", for_op, 0, 0, c, c));
-    let for_opnd<outer, blk, for_op, pos, body, entry, sl, arg>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), Operand(for_op, sl, arg)) -> OrdItem("for_opnd", for_op, 0, 0, sl, sl));
+    let for_opnd<outer, blk, for_op, pos, body, entry, sl, arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), Operand(for_op, sl, Node::Anchor(for_op), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))) -> OrdItem("for_opnd", for_op, 0, 0, sl, sl));
     Schedule::Once(List(chain, exit, gmem_irr, gmem_ham, mem_op, for_chain, for_opnd))
 };
 
@@ -455,12 +456,12 @@ let phase_static_writes = || -> Schedule {
     let ty_exsel<r, l, ty>: Rule(ExitSelTy(r, l, ty) -> VarTy(r, l, (0 - 2), ty));
     let ty_ch<r, s, c>: Rule((VarScope(r, s), RegionChain(r, c)) -> VarTy(r, s, c, Ty::State));
     let ty_ret<r, owner, e, s>: Rule((TargetRegion(r, owner, e), VarScope(r, s)) -> VarTy(r, s, r, Ty::RetType(owner)));
-    let ty_ssa<r, s, v, ty, dk, o, sl, decl>: Rule((TrackedVar(r, v), VarScope(r, s), Value(v, ty, dk, o, sl, decl)) -> VarTy(r, s, v, Ty::Exact(ty)));
+    let ty_ssa<r, s, v, ty, dk, o, sl, decl, result_stamp_0>: Rule((TrackedVar(r, v), VarScope(r, s), Value(v, ty, dk, o, sl, decl, result_stamp_0)) -> VarTy(r, s, v, Ty::Exact(ty)));
 
     // Block static write sets & control-variable overwrite flags.
     let bw_mem<r, b, c>: Rule(BlockHasMemOp(r, b, c) -> BlockWritesVar(r, b, c));
-    let bw_res<r, o, e, b, v, oid, k, pos, d, loc, ty, sl, decl>: Rule((TargetRegion(r, o, e), TrackedVar(r, v), Operation(oid, k, "block", b, pos, d, loc), Value(v, ty, "result", oid, sl, decl)) -> BlockWritesVar(r, b, v));
-    let bw_ret<r, o, e, b, term, val>: Rule((TargetRegion(r, o, e), CfgReachableExit(r, b, term, dialects::func::r#return.kind), Operand(term, 0, val)) -> BlockWritesVar(r, b, r));
+    let bw_res<r, o, e, b, v, oid, k, pos, d, loc, ty, sl, decl, result_stamp_0>: Rule((TargetRegion(r, o, e), TrackedVar(r, v), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)), Value(v, ty, "result", oid, sl, decl, result_stamp_0)) -> BlockWritesVar(r, b, v));
+    let bw_ret<r, o, e, b, term, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((TargetRegion(r, o, e), CfgReachableExit(r, b, term, dialects::func::r#return.kind), Operand(term, 0, Node::Anchor(term), Expr::At(val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))) -> BlockWritesVar(r, b, r));
 
     let ctrl_br_gen<r, lh, b, term, dst, cv, w, cval>: Rule((BlockScope(r, b, lh), BlockTerm(r, b, term, dialects::cfg::br.kind), Successor(term, 0, dst), GenLoopTarget(r, lh, dst, cv, w, cval)) -> BlockTermSetsCtrl(r, b, cv));
     let ctrl_ret_gen<r, lh, b, term>: Rule((BlockScope(r, b, lh), NatLoopHeader(r, lh), !IsTailLoop(r, lh), BlockTerm(r, b, term, dialects::func::r#return.kind)) -> BlockTermSetsCtrl(r, b, (0 - 1)));
@@ -486,7 +487,7 @@ let phase_flow = || -> Schedule {
     let ch_init_one<r, o, e, c>: Rule((TargetRegion(r, o, e), !IsForBody(r), OrdCount("chain", r, 0, 0, 1), RegionChain(r, c)) -> ChainInit(r, c, Val::EntryState(r)));
     let ch_init_split<r, o, e, n, k, c, idx>: Rule((TargetRegion(r, o, e), !IsForBody(r), OrdCount("chain", r, 0, 0, n), less(int_lit(1), n) == true, OrdIdx("chain", r, 0, 0, k, c, idx)) -> ChainInit(r, c, Val::SplitState(r, idx)));
     let ch_init_for<outer, blk, for_op, pos, body, entry, k, c, idx>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), OrdIdx("for_ch", for_op, 0, 0, k, c, idx)) -> ChainInit(body, c, Val::ForPort(for_op, idx)));
-    let reg_in_arg<r, owner, entry, v, ty, sl, decl>: Rule((TargetRegion(r, owner, entry), TrackedVar(r, v), Value(v, ty, "block", entry, sl, decl)) -> RegInVal(Reg::Orig(r), r, v, Val::Orig(v)));
+    let reg_in_arg<r, owner, entry, v, ty, sl, decl, result_stamp_0>: Rule((TargetRegion(r, owner, entry), TrackedVar(r, v), Value(v, ty, "block", entry, sl, decl, result_stamp_0)) -> RegInVal(Reg::Orig(r), r, v, Val::Orig(v)));
     let reg_in_ch<r, c, val>: Rule(ChainInit(r, c, val) -> RegInVal(Reg::Orig(r), r, c, val));
     let reg_in_for_outer<outer, blk, for_op, pos, body, entry, v, val>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), TrackedVar(outer, v), !RegionChain(outer, v), !ValueDefBlock(body, blk, v), BlockInVal(outer, blk, v, val))
         -> RegInVal(Reg::Orig(body), body, v, val));
@@ -509,12 +510,12 @@ let phase_flow = || -> Schedule {
     // BlockOutVal + unified TermReadVal (eliminates tracked/untracked rule pairs).
     let blk_out_pass<r, b, v, val>: Rule((BlockInVal(r, b, v, val), !BlockWritesVar(r, b, v)) -> BlockOutVal(r, b, v, val));
     let blk_out_mem<r, b, c, k, oid, st>: Rule((OrdItem("mem", r, b, c, k, oid), !OrdHasNext("mem", r, b, c, k), MemOpOutState(r, b, oid, c, st)) -> BlockOutVal(r, b, c, st));
-    let blk_out_res<r, o, e, b, oid, k, pos, d, loc, v, ty, sl, decl>: Rule((TargetRegion(r, o, e), TrackedVar(r, v), Operation(oid, k, "block", b, pos, d, loc), !IsForOp(oid), Value(v, ty, "result", oid, sl, decl)) -> BlockOutVal(r, b, v, Val::Orig(v)));
+    let blk_out_res<r, o, e, b, oid, k, pos, d, loc, v, ty, sl, decl, result_stamp_0>: Rule((TargetRegion(r, o, e), TrackedVar(r, v), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)), !IsForOp(oid), Value(v, ty, "result", oid, sl, decl, result_stamp_0)) -> BlockOutVal(r, b, v, Val::Orig(v)));
     let blk_out_for_res<r, b, oid, pos, body, entry, sl, v>: Rule((ForOpInfo(r, b, oid, pos, body, entry), ForOrigRes(r, oid, sl, v)) -> BlockOutVal(r, b, v, Val::ForRes(oid, sl)));
     let tread_tr<r, b, arg, val>: Rule((TermOperand(r, b, arg), TrackedVar(r, arg), BlockOutVal(r, b, arg, val)) -> TermReadVal(r, b, arg, val));
     let tread_un<r, b, arg>: Rule((TermOperand(r, b, arg), !TrackedVar(r, arg)) -> TermReadVal(r, b, arg, Val::Orig(arg)));
-    let blk_out_ret<r, b, term, arg, val>: Rule((BlockTerm(r, b, term, dialects::func::r#return.kind), Operand(term, 0, arg), TermReadVal(r, b, arg, val)) -> BlockOutVal(r, b, r, val));
-    let for_yield<r, b, term, slot, arg, val>: Rule((IsForBody(r), BlockTerm(r, b, term, dialects::scf::r#yield.kind), Operand(term, slot, arg), TermReadVal(r, b, arg, val)) -> ForBodyYieldVal(r, slot, val));
+    let blk_out_ret<r, b, term, arg, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((BlockTerm(r, b, term, dialects::func::r#return.kind), Operand(term, 0, Node::Anchor(term), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), TermReadVal(r, b, arg, val)) -> BlockOutVal(r, b, r, val));
+    let for_yield<r, b, term, slot, arg, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((IsForBody(r), BlockTerm(r, b, term, dialects::scf::r#yield.kind), Operand(term, slot, Node::Anchor(term), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), TermReadVal(r, b, arg, val)) -> ForBodyYieldVal(r, slot, val));
 
     // BlockPostBrVal: cfg.br assigns & terminator control updates.
     let br_pass<r, b, v, val>: Rule((BlockIsBr(r, b), BlockOutVal(r, b, v, val), !BlockEdgeWrites(r, b, 0, v), !BlockTermSetsCtrl(r, b, v)) -> BlockPostBrVal(r, b, v, val));
@@ -550,7 +551,7 @@ let phase_flow = || -> Schedule {
 
     // SESE branch predicate & arm entry/exit values.
     let sese_pred_loop<r, s, l, val>: Rule((ActiveSese(r, s, l), IsLoopDagNode(r, s, l), LoopExitSelVal(r, l, 0, val)) -> SesePredVal(r, s, l, val));
-    let sese_pred_blk<r, s, h, term, kind, arg, val>: Rule((ActiveSese(r, s, h), !IsLoopDagNode(r, s, h), BlockTerm(r, h, term, kind), Operand(term, 0, arg), TermReadVal(r, h, arg, val)) -> SesePredVal(r, s, h, val));
+    let sese_pred_blk<r, s, h, term, kind, arg, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((ActiveSese(r, s, h), !IsLoopDagNode(r, s, h), BlockTerm(r, h, term, kind), Operand(term, 0, Node::Anchor(term), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), TermReadVal(r, h, arg, val)) -> SesePredVal(r, s, h, val));
     let sarm_in_port<r, s, h, arm, slot, dst, c>: Rule((BranchArm(r, s, h, arm, slot, dst), SeseFwdChain(r, s, h, c)) -> SeseArmInVal(r, s, h, arm, c, Val::SesePort(r, s, h, arm, c)));
     let sarm_in_edge<r, s, h, arm, slot, dst, param, arg, val>: Rule((BranchArm(r, s, h, arm, slot, dst), !IsLoopDagNode(r, s, h), LiveEdgeAssign(r, h, slot, param, arg), TermReadVal(r, h, arg, val)) -> SeseArmInVal(r, s, h, arm, param, val));
     let sarm_in_pass_blk<r, s, h, arm, slot, dst, v, val>: Rule((BranchArm(r, s, h, arm, slot, dst), !IsLoopDagNode(r, s, h), PreBranchVal(r, s, h, v, val), !SeseFwdChain(r, s, h, v), !BlockEdgeWrites(r, h, slot, v), !SeseArmSetsCtrl(r, s, h, arm, v))
@@ -587,7 +588,7 @@ let phase_flow = || -> Schedule {
     let step_pre_ham_entry<r, s, h, isl, t, v, val>: Rule((ActiveHammock(r, s, h), StepSite(r, s, h, h, isl, t), PreBranchVal(r, s, h, v, val)) -> StepPreVal(r, s, h, h, v, val));
     let step_pre_mem<r, s, o, m, isl, t, v, val>: Rule((StepSite(r, s, o, m, isl, t), StepHome(r, s, o, m, Reg::GuardArm(r, s, o, m, 1)), GuardTruePreStepVal(r, s, o, m, v, val)) -> StepPreVal(r, s, o, m, v, val));
     let step_pred_loop<r, s, o, src, t, val>: Rule((StepSite(r, s, o, src, 1, t), LoopExitSelVal(r, src, 0, val)) -> StepPredVal(r, s, o, src, val));
-    let step_pred_blk<r, s, o, src, term, arg, val>: Rule((StepSite(r, s, o, src, 0, term), Operand(term, 0, arg), TermReadVal(r, src, arg, val)) -> StepPredVal(r, s, o, src, val));
+    let step_pred_blk<r, s, o, src, term, arg, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((StepSite(r, s, o, src, 0, term), Operand(term, 0, Node::Anchor(term), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), TermReadVal(r, src, arg, val)) -> StepPredVal(r, s, o, src, val));
     let sarm_edge<r, s, o, src, arm, slot, dst, term, param, arg, val>: Rule((StepSite(r, s, o, src, 0, term), StepSiteArm(r, s, o, src, arm, slot, dst), StepVar(r, s, o, src, param), LiveEdgeAssign(r, src, slot, param, arg), TermReadVal(r, src, arg, val)) -> (StepArmOutVal(r, s, o, src, arm, param, val), HasStepArmOutVal(r, s, o, src, arm, param)));
     let sarm_pass_blk<r, s, o, src, arm, slot, dst, term, v, val>: Rule((StepSite(r, s, o, src, 0, term), StepSiteArm(r, s, o, src, arm, slot, dst), StepVar(r, s, o, src, v), StepPreVal(r, s, o, src, v, val), !BlockEdgeWrites(r, src, slot, v), !StepArmSetsCtrl(r, s, o, src, arm, v)) -> (StepArmOutVal(r, s, o, src, arm, v, val), HasStepArmOutVal(r, s, o, src, arm, v)));
     let sarm_pass_loop<r, s, o, src, arm, slot, dst, t, v, val>: Rule((StepSite(r, s, o, src, 1, t), StepSiteArm(r, s, o, src, arm, slot, dst), StepVar(r, s, o, src, v), StepPreVal(r, s, o, src, v, val), !StepArmSetsCtrl(r, s, o, src, arm, v)) -> (StepArmOutVal(r, s, o, src, arm, v, val), HasStepArmOutVal(r, s, o, src, arm, v)));
@@ -599,8 +600,8 @@ let phase_flow = || -> Schedule {
     let linit_exsel<r, l, home, ty>: Rule((LoopPortVar(r, l, (0 - 2)), LoopHome(r, l, home), VarTy(r, l, (0 - 2), ty)) -> (LoopInitVal(r, l, (0 - 2), Val::Zero(home, ty)), HasLoopInitVal(r, l, (0 - 2))));
     let linit_dag<r, ps, l, v, val>: Rule((LoopPortVar(r, l, v), !LoopExitOnly(r, l, v), v != (0 - 2), NodeInVal(r, ps, l, v, val), l != ps) -> (LoopInitVal(r, l, v, val), HasLoopInitVal(r, l, v)));
     let linit_in_irr<r, ps, rep, h, v, val>: Rule((LoopPortVar(r, h, v), !LoopExitOnly(r, h, v), v != (0 - 2), IrredScc(r, ps, h, rep), NatLoopHeader(r, h), RegInVal(Reg::GuardArm(r, ps, rep, h, 1), r, v, val)) -> (LoopInitVal(r, h, v, val), HasLoopInitVal(r, h, v)));
-    let lpred_tail_0<r, h, latch, ex, ee, term, arg, val>: Rule((TailLoop(r, h, latch, ex, 0, ee), BlockTerm(r, latch, term, dialects::cfg::cond_br.kind), Operand(term, 0, arg), TermReadVal(r, latch, arg, val)) -> (LoopPredVal(r, h, val), HasLoopPredVal(r, h)));
-    let lpred_tail_1<r, h, latch, ex, ee, term, arg, val>: Rule((TailLoop(r, h, latch, ex, 1, ee), BlockTerm(r, latch, term, dialects::cfg::cond_br.kind), Operand(term, 0, arg), TermReadVal(r, latch, arg, val)) -> (LoopPredVal(r, h, Val::Not(Reg::LoopBody(r, h), val)), HasLoopPredVal(r, h), SynthOrd(Val::Not(Reg::LoopBody(r, h), val), 900000000)));
+    let lpred_tail_0<r, h, latch, ex, ee, term, arg, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((TailLoop(r, h, latch, ex, 0, ee), BlockTerm(r, latch, term, dialects::cfg::cond_br.kind), Operand(term, 0, Node::Anchor(term), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), TermReadVal(r, latch, arg, val)) -> (LoopPredVal(r, h, val), HasLoopPredVal(r, h)));
+    let lpred_tail_1<r, h, latch, ex, ee, term, arg, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((TailLoop(r, h, latch, ex, 1, ee), BlockTerm(r, latch, term, dialects::cfg::cond_br.kind), Operand(term, 0, Node::Anchor(term), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), TermReadVal(r, latch, arg, val)) -> (LoopPredVal(r, h, Val::Not(Reg::LoopBody(r, h), val)), HasLoopPredVal(r, h), SynthOrd(Val::Not(Reg::LoopBody(r, h), val), 900000000)));
     let lcont_tail_exonly<r, h, v, z>: Rule((IsTailLoop(r, h), LoopExitOnly(r, h, v), LoopInitVal(r, h, v, z)) -> (LoopContVal(r, h, v, z), HasLoopContVal(r, h, v)));
     let lcont_tail_assign<r, h, latch, ex, be, ee, v, arg, val>: Rule((TailLoop(r, h, latch, ex, be, ee), LoopPortVar(r, h, v), !LoopExitOnly(r, h, v), LiveEdgeAssign(r, latch, be, v, arg), TermReadVal(r, latch, arg, val)) -> (LoopContVal(r, h, v, val), HasLoopContVal(r, h, v)));
     let lcont_tail_pass<r, h, latch, ex, be, ee, v, val>: Rule((TailLoop(r, h, latch, ex, be, ee), LoopPortVar(r, h, v), !LoopExitOnly(r, h, v), !BlockEdgeWrites(r, latch, be, v), BlockOutVal(r, latch, v, val)) -> (LoopContVal(r, h, v, val), HasLoopContVal(r, h, v)));
@@ -658,7 +659,7 @@ let phase_fold_prep = || -> Schedule {
     let const_orig<v, bit>: Rule(OrigConstBit(v, bit) -> IsConstBit(Val::Orig(v), bit));
     let var_i1_lit<r, s, v>: Rule(VarTy(r, s, v, Ty::I1) -> VarIsI1(r, s, v));
     let var_i1_exact<r, s, v, ty, ctor, args>: Rule((VarTy(r, s, v, Ty::Exact(ty)), TypeTerm(ty, ctor, args), integer_width(args) == 1) -> VarIsI1(r, s, v));
-    let arm_op_blk<r, s, h, arm, b, oid, k, pos, d, loc>: Rule((BlockHome(r, b, Reg::SeseArm(r, s, h, arm)), Operation(oid, k, "block", b, pos, d, loc), !TermOp(oid)) -> SeseArmHasOps(r, s, h));
+    let arm_op_blk<r, s, h, arm, b, oid, k, pos, d, loc>: Rule((BlockHome(r, b, Reg::SeseArm(r, s, h, arm)), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)), !TermOp(oid)) -> SeseArmHasOps(r, s, h));
     let arm_op_loop<r, s, h, arm, l>: Rule(LoopHome(r, l, Reg::SeseArm(r, s, h, arm)) -> SeseArmHasOps(r, s, h));
     let arm_op_sese<r, s, h, arm, h2>: Rule((ActiveSese(r, s, h2), NodeHome(r, s, h2, Reg::SeseArm(r, s, h, arm))) -> SeseArmHasOps(r, s, h));
     let arm_op_ham<r, s, h, arm, h2>: Rule((ActiveHammock(r, s, h2), NodeHome(r, s, h2, Reg::SeseArm(r, s, h, arm))) -> SeseArmHasOps(r, s, h));
@@ -748,17 +749,17 @@ let phase_emit_raw = || -> Schedule {
     let sw_step_res<r, s, o, src, isl, t, k, v, idx, ty>: Rule((StepSite(r, s, o, src, isl, t), OrdIdx("sv", s, o, src, k, v, idx), VarTy(r, s, v, ty)) -> OutSwitchRes(Sw::Step(r, s, o, src), idx, ty, Val::StepRes(r, s, o, src, v)));
     let sw_step_yield<r, s, o, src, arm, slot, dst, k, v, idx, val>: Rule((StepSiteArm(r, s, o, src, arm, slot, dst), OrdIdx("sv", s, o, src, k, v, idx), StepArmOutVal(r, s, o, src, arm, v, val)) -> OutYield(Reg::StepArm(r, s, o, src, arm), idx, val));
 
-    let move_op<r, b, reg, base, oid, k, pos, d, loc>: Rule((BlockHome(r, b, reg), BlockBaseOrder(r, b, base), Operation(oid, k, "block", b, pos, d, loc), !TermOp(oid), !IsForOp(oid)) -> (OutMovedOp(oid, reg, (base + pos)), MovedOp(oid)));
-    let rw_op_in<r, o, e, b, oid, k, pos, d, loc, slot, arg, val>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(oid, k, "block", b, pos, d, loc), !TermOp(oid), !IsForOp(oid), Operand(oid, slot, arg), TrackedVar(r, arg), !ValueDefBlock(r, b, arg), BlockInVal(r, b, arg, val)) -> OutRewriteOperand(oid, slot, val));
-    let rw_op_blkarg<r, o, e, b, oid, k, pos, d, loc, slot, arg, ty, sl, decl, val>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(oid, k, "block", b, pos, d, loc), !TermOp(oid), !IsForOp(oid), Operand(oid, slot, arg), Value(arg, ty, "block", b, sl, decl), BlockInVal(r, b, arg, val)) -> OutRewriteOperand(oid, slot, val));
-    let rw_op_forres<r, b, oid, k, pos, d, loc, slot, arg, fop, fsl>: Rule((ForOrigRes(r, fop, fsl, arg), CfgReachable(r, b), Operation(oid, k, "block", b, pos, d, loc), !TermOp(oid), !IsForOp(oid), Operand(oid, slot, arg), ValueDefBlock(r, b, arg)) -> OutRewriteOperand(oid, slot, Val::ForRes(fop, fsl)));
+    let move_op<r, b, reg, base, oid, k, pos, d, loc>: Rule((BlockHome(r, b, reg), BlockBaseOrder(r, b, base), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)), !TermOp(oid), !IsForOp(oid)) -> (OutMovedOp(oid, reg, (base + pos)), MovedOp(oid)));
+    let rw_op_in<r, o, e, b, oid, k, pos, d, loc, slot, arg, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)), !TermOp(oid), !IsForOp(oid), Operand(oid, slot, Node::Anchor(oid), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), TrackedVar(r, arg), !ValueDefBlock(r, b, arg), BlockInVal(r, b, arg, val)) -> OutRewriteOperand(oid, slot, val));
+    let rw_op_blkarg<r, o, e, b, oid, k, pos, d, loc, slot, arg, ty, sl, decl, val, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((TargetRegion(r, o, e), CfgReachable(r, b), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)), !TermOp(oid), !IsForOp(oid), Operand(oid, slot, Node::Anchor(oid), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), Value(arg, ty, "block", b, sl, decl, result_stamp_0), BlockInVal(r, b, arg, val)) -> OutRewriteOperand(oid, slot, val));
+    let rw_op_forres<r, b, oid, k, pos, d, loc, slot, arg, fop, fsl, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((ForOrigRes(r, fop, fsl, arg), CfgReachable(r, b), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)), !TermOp(oid), !IsForOp(oid), Operand(oid, slot, Node::Anchor(oid), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), ValueDefBlock(r, b, arg)) -> OutRewriteOperand(oid, slot, Val::ForRes(fop, fsl)));
     let append_st<r, b, oid, c, st>: Rule((MemOpInState(r, b, oid, c, st), !IsForOp(oid)) -> OutAppendState(oid, st, Val::MemState(oid)));
 
-    let for_op<outer, blk, for_op, pos, body, entry, reg, base, n, lb, ub, step, iv, iv_ty, iv_d>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), BlockHome(outer, blk, reg), BlockBaseOrder(outer, blk, base), OrdCount("for_opnd", for_op, 0, 0, n),
-         Operand(for_op, 0, lb), Operand(for_op, (n - 2), ub), Operand(for_op, (n - 1), step), Value(iv, iv_ty, "block", entry, 0, iv_d))
+    let for_op<outer, blk, for_op, pos, body, entry, reg, base, n, lb, ub, step, iv, iv_ty, iv_d, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, pointer_node_1, pointer_owners_1, pointer_site_1, pointer_epoch_1, pointer_node_2, pointer_owners_2, pointer_site_2, pointer_epoch_2, result_stamp_0>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), BlockHome(outer, blk, reg), BlockBaseOrder(outer, blk, base), OrdCount("for_opnd", for_op, 0, 0, n),
+         Operand(for_op, 0, Node::Anchor(for_op), Expr::At(lb, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), Operand(for_op, (n - 2), Node::Anchor(for_op), Expr::At(ub, pointer_node_1, pointer_owners_1, pointer_site_1, pointer_epoch_1)), Operand(for_op, (n - 1), Node::Anchor(for_op), Expr::At(step, pointer_node_2, pointer_owners_2, pointer_site_2, pointer_epoch_2)), Value(iv, iv_ty, "block", entry, 0, iv_d, result_stamp_0))
         -> (OutFor(for_op, reg, (base + pos), body, Val::Orig(lb), Val::Orig(ub), Val::Orig(step)), OutForBody(Reg::Orig(body), Val::Orig(iv), Val::Orig(ub), Val::Orig(step))));
-    let for_init_val<outer, blk, for_op, pos, body, entry, n, sl, arg>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), OrdCount("for_opnd", for_op, 0, 0, n), Operand(for_op, sl, arg), less(int_lit(0), sl) == true, less(sl, (n - 2)) == true) -> OutForInit(for_op, (sl - 1), Val::Orig(arg)));
-    let for_res_val<outer, blk, for_op, pos, body, entry, sl, v, ty, decl>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), Value(v, ty, "result", for_op, sl, decl)) -> OutForRes(for_op, sl, Ty::Exact(ty), Val::ForRes(for_op, sl)));
+    let for_init_val<outer, blk, for_op, pos, body, entry, n, sl, arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), OrdCount("for_opnd", for_op, 0, 0, n), Operand(for_op, sl, Node::Anchor(for_op), Expr::At(arg, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), less(int_lit(0), sl) == true, less(sl, (n - 2)) == true) -> OutForInit(for_op, (sl - 1), Val::Orig(arg)));
+    let for_res_val<outer, blk, for_op, pos, body, entry, sl, v, ty, decl, result_stamp_0>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), Value(v, ty, "result", for_op, sl, decl, result_stamp_0)) -> OutForRes(for_op, sl, Ty::Exact(ty), Val::ForRes(for_op, sl)));
     let for_yield_val<body, sl, val>: Rule(ForBodyYieldVal(body, sl, val) -> OutYield(Reg::Orig(body), sl, val));
     let for_yield_ch<outer, blk, for_op, pos, body, entry, k, c, idx, val>: Rule((ForOpInfo(outer, blk, for_op, pos, body, entry), OrdIdx("for_ch", for_op, 0, 0, k, c, idx), RootChainVal(body, c, val)) -> OutYield(Reg::Orig(body), (1000000 + idx), val));
     let for_ch_in<for_op, idx, st>: Rule(ForOpChainIn(for_op, idx, st) -> (OutForInit(for_op, (2000000 + idx), st), OutForRes(for_op, (2000000 + idx), Ty::State, Val::ForState(for_op, idx))));
@@ -798,7 +799,7 @@ let phase_emit_final = || -> Schedule {
     let s_not<v, reg, c, ord>: Rule((NeedVal(v), v == Val::Not(reg, c), SynthOrd(v, ord)) -> OutSynth(v, reg, ord));
     let s_cmp<v, reg, p, a, b, ord>: Rule((NeedVal(v), v == Val::Cmp(reg, p, a, b), SynthOrd(v, ord)) -> OutSynth(v, reg, ord));
     let s_sub<v, reg, a, b, ord>: Rule((NeedVal(v), v == Val::Sub(reg, a, b), SynthOrd(v, ord)) -> OutSynth(v, reg, ord));
-    let erase_op<r, o, e, b, lay, oid, k, pos, d, loc>: Rule((TargetRegion(r, o, e), Block(b, r, lay), Operation(oid, k, "block", b, pos, d, loc), !MovedOp(oid)) -> OutEraseOp(oid));
+    let erase_op<r, o, e, b, lay, oid, k, pos, d, loc>: Rule((TargetRegion(r, o, e), Block(b, r, lay), Operation(oid, k, "block", b, pos, d, loc, Node::Anchor(oid)), !MovedOp(oid)) -> OutEraseOp(oid));
     let erase_blk<r, o, e, b, lay>: Rule((TargetRegion(r, o, e), Block(b, r, lay)) -> OutEraseBlock(b));
     Schedule::Once(List(s_const, s_zero, s_not, s_cmp, s_sub, erase_op, erase_blk))
 };

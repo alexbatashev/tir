@@ -1,13 +1,12 @@
-use tir_egglog::{ExtractRoot, extract::DEFAULT_COST_MODEL};
-
 use crate::{Context, OpId, Pass, PassError};
+use tir_egglog::{ExtractRoot, extract::DEFAULT_COST_MODEL};
 
 #[allow(dead_code)]
 pub(crate) mod generated {
     include!(concat!(env!("OUT_DIR"), "/eqsat.rs"));
 }
 
-/// Saturate the checked CDSL equations and extract the selected definitions.
+/// Saturate the checked CDSL equations and extract into live IR.
 #[derive(Default)]
 pub struct EqSatPass;
 
@@ -25,29 +24,26 @@ impl Pass for EqSatPass {
     }
 
     fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
-        let values: Vec<_> = context
-            .subtree_ops(&[root])
-            .into_iter()
-            .flat_map(|op| context.op_results(op))
-            .collect();
-        if values.is_empty() {
-            return Ok(());
-        }
-
         let mut engine = context.egraph();
         let db = engine.database_mut();
         let invalid = |error: tir_egglog::Error| PassError::InvalidRuleSet(error.to_string());
-        let definition = generated::table_definition(db).map_err(invalid)?;
-        let evidence = generated::table_evidence(db).map_err(invalid)?;
-        let roots: Vec<_> = values
-            .into_iter()
-            .map(|value| ExtractRoot::Key(definition, vec![db.base(i64::from(value.number()))]))
+        let operands = db.table(stringify!(Operand)).map_err(invalid)?;
+        let operations = db.table(stringify!(Operation)).map_err(invalid)?;
+        let attributes = db.table(stringify!(Attribute)).map_err(invalid)?;
+        let values = db.table(stringify!(Value)).map_err(invalid)?;
+        let yields = db.table(stringify!(Yield)).map_err(invalid)?;
+        let mut roots: Vec<_> = db
+            .rows(operands)
+            .map(|row| ExtractRoot::Key(operands, row.values().take(3).collect()))
             .collect();
+        roots.push(ExtractRoot::Table(yields));
+        let _scope = context.begin_eqsat(root);
         generated::run(
             db,
             &roots,
-            &[evidence],
+            &[operations, values, operands, attributes],
             &[
+                generated::seed(),
                 generated::project(),
                 generated::type_evidence(),
                 generated::builtin_rewrites(),
