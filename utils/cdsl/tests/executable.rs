@@ -79,7 +79,6 @@ use std::core::*;
 
 pub mod first {
     use std::core::*;
-    use std::ir::Bits;
     use std::bits;
 
     pub enum FirstTag { Alpha, Beta }
@@ -506,12 +505,10 @@ fn container_sorts_mutually_recursive_enums_and_rewrite_lowering_execute() {
 
     let source = r#"
 use std::core::*;
-use std::ir::{Bits, OperationKind};
 use std::bits;
 
 pub mod ops {
     use std::core::*;
-    use std::ir::Bits;
     use std::bits;
 
     pub let addi<w: Nat> = op {
@@ -745,7 +742,6 @@ pub mod eqsat;
         "defs/ir.cdsl",
         r#"
 use std::core::*;
-use std::ir::OperationKind;
 
 pub enum Op {
     Node(OperationKind, Vec<Val>),
@@ -823,7 +819,6 @@ pub let run = |rules: List<Rewrite>, cost: CostModel| {
         "defs/eqsat/rewrites.cdsl",
         r#"
 use std::core::*;
-use std::ir::Bits;
 use std::bits;
 
 pub let same_op<w: Nat> = op {
@@ -878,7 +873,6 @@ pub let core_rewrites = || -> List<Rewrite> { List(idemp) };
         r#"
 use std::core::*;
 use core_pkg::ir::*;
-use std::ir::Bits;
 use std::bits;
 
 pub let keep_left<w: Nat> = op {

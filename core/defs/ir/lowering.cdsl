@@ -1,6 +1,6 @@
 use std::core::*;
-use std::ir::{OperationKind, TypeId, ValueId, integer_width};
-use ir::TypeTerm;
+use ir::{TypeTerm, integer_width};
+use ir::types::{AttrHandle, TypeId, ValueId};
 
 pub enum Expr {
     Input(ValueId),
@@ -239,10 +239,19 @@ pub let type_evidence: List<Rule> = {
 
 use ir::{Attribute, Operand, Operation, Value};
 use ir::scope::{operation_role, result_role};
-use std::ir::AttrHandle;
-use std::ir::{Bits, op_attrs, op_operands};
 
 pub let integer_attribute: (AttrHandle, Int) -> BigInt;
+
+let op_operands = |op: OpDef| -> List<Port> {
+    match op { OpDef::Define(_, _, _, ops, _, _, _, _, _, _, _, _, _, _, _, _) => ops }
+};
+
+let op_attrs = |op: OpDef| -> List<Port> {
+    match op { OpDef::Define(_, _, _, _, _, attrs, _, _, _, _, _, _, _, _, _, _) => attrs }
+};
+
+extract rust op_operands => "@ct";
+extract rust op_attrs    => "@ct";
 
 let source_ops = rec |term: Term| -> List<(OpDef, Option<Int>)> {
     match term {

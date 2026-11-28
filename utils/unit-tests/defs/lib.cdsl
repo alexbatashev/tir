@@ -1,5 +1,4 @@
 use std::core::*;
-use std::ir::BackendReg;
 
 pub mod dialects;
 pub mod eqsat;

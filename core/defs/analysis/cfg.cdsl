@@ -2,7 +2,6 @@
 
 use std::core::*;
 use std::int::less;
-use std::ir::{OperationId, OperationKind};
 use ir::{Arm, Attribute, Binding, Block, Control, Operand, Operation, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, Yield};
 use ir::scope::{ReaderAt, block_role, graph_role, readers};
 

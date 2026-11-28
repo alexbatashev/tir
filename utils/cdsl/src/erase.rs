@@ -4309,7 +4309,6 @@ fn erase_opdef_mode(sig: &mut Signature, module_prefix: Option<&str>) -> Result<
     let decl_order = sig.decl_order.clone();
     let mut decls_out = Vec::new();
 
-    // Check if the selected module IS `std::ir::interfaces` (`@tir_interfaces`)
     for d in &decl_order {
         if let Decl::Extract(ExtractTarget::Rust, sym, ExtractSpec::Const(tag)) = d
             && matches_module_prefix(sig.interner.resolve(*sym), module_prefix)

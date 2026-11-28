@@ -1,6 +1,5 @@
 // EqSat Equality Saturation Pass.
 use std::core::*;
-use eqsat_link as std;
 
 mod rewrites;
 pub use ir::lowering::{Definition, Evidence, type_evidence};

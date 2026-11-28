@@ -1,10 +1,16 @@
 use std::core::*;
-use std::ir::{AttrHandle, BlockId, OperationId, OperationKind, RegionId, TypeId, ValueId};
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
 
 pub mod scope;
 pub mod lowering;
 pub mod signatures;
-pub use std::ir::{integer_width, type_argument, fp_format};
+pub mod types;
+pub mod interfaces;
+pub mod rewrites;
+
+pub let integer_width: Int -> Int;
+pub let fp_format: Int -> Int;
+pub let type_argument: (Int, Int) -> Int;
 
 pub let TypeTerm: Relation<{ id: TypeId, constructor: Int, arguments: Int }>;
 pub let TypeCtor: Relation<{ id: Int, dialect: String, name: String, declaration: Int, default_argument: Int }>;

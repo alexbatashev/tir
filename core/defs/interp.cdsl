@@ -3,7 +3,7 @@
 // exit have separate domains so a continuation cannot observe an exit effect.
 use std::core::*;
 use std::int::less;
-use std::ir::{OperationId, OperationKind, ValueId};
+use ir::types::ValueId;
 
 pub enum Domain {
     Root(Int),

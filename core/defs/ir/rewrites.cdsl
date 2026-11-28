@@ -29,3 +29,12 @@ extract rust same_type     => "@ct";
 extract rust layout_scoped => "@ct";
 extract rust not_i1        => "@ct";
 extract rust no_semantics  => "@ct";
+
+let unsupported_attribute: Guard = Guard::Fact(Fact::Neq(int_lit(0), int_lit(0)));
+pub let no_attr = |name: String| -> Guard {
+    let semantics: Rule(() -> ());
+    match semantics {
+        Rule::Clause(field, _, _) => if field == name { Guard::NoSemantics } else { unsupported_attribute },
+        _ => unsupported_attribute,
+    }
+};

@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{Bits, PointerPred, Predicate, Ptr, State, TypeAttr, UInt};
+use ir::types::{PointerPred, Predicate, Ptr, TypeAttr, UInt};
 
 pub let alloca<P> = op {
     signature: () -> (result: Ptr<P>, state: ..State),

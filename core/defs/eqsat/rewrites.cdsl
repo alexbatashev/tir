@@ -1,12 +1,7 @@
 // Algebraic, bitwise, cast, floating-point, and pointer rewrite rules.
-//
-// Every rule below is written directly over typed dialect `OpDef`s and
-// lowered via `std::ir::rewrites::lower_eqsat_rewrites` during EqSat
-// compilation (and reused for standalone `RuleCollection`s like
-// `add_zero_rewrites` / `builtin_rewrites`).
 
 use std::core::*;
-use std::ir::rewrites::{
+use ir::rewrites::{
     all_ones, defined, layout_scoped, no_attr, not_i1, same_type, wrapping,
 };
 use dialects::builtin::{

@@ -15,6 +15,18 @@ pub type MultiSet<T>;
 pub type Map<K, V>;
 pub type Pair<A, B>;
 
+pub type Bits<W: Nat>;
+pub type BackendReg;
+pub type Register;
+pub type State;
+pub type OperationId;
+pub type OperationKind;
+
+extract rust OperationId   => "@scoped:OperationId";
+extract rust OperationKind => "OperationKind";
+extract egglog OperationId   => "i64";
+extract egglog OperationKind => "NativeIdentity";
+
 pub enum Option<A> {
     None,
     Some(A),

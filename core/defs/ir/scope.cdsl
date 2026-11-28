@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{OperationId, RegionId};
+use ir::types::RegionId;
 use ir::{Block, Operand, Operation, Region, Value, Yield};
 
 pub let ReaderAt: Relation<(OperationId, RegionId, OperationId)>;

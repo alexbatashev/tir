@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{AnyRegion, Function, State, TypeAttr};
+use ir::types::{AnyRegion, Function, TypeAttr};
 
 pub let call = op {
     signature: (callee: Function<Any, Any>, args: ..Any, state: ..State) -> (result: Any, out_state: ..State),

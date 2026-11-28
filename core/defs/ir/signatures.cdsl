@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{OperationId, OperationKind, TypeId};
+use ir::types::TypeId;
 use ir::{Binding, Operand, Operation, Region, Value};
 use ir::scope::{entry_role, region_role, result_role};
 

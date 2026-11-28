@@ -6,7 +6,7 @@
 // Symbolic RVSDG sorts.
 use std::core::*;
 use std::int::less;
-use std::ir::{OperationKind, integer_width};
+use ir::integer_width;
 
 pub enum Reg {
     Orig(Int),

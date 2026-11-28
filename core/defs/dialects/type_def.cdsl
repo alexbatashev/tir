@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{ArrayAttr, DictAttr, TypeAttr};
+use ir::types::{ArrayAttr, DictAttr, TypeAttr};
 
 pub let def = op {
     dialect: "type",

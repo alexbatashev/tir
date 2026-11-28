@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         #[cfg(feature = "interp")]
         ("core::interp::*", Program("interp.rs")),
-        ("core::std::ir::interfaces::*", OpDef("interfaces.rs")),
+        ("core::ir::interfaces::*", OpDef("interfaces.rs")),
         ("core::dialects::builtin::*", OpDef("builtin.rs")),
         ("core::dialects::fp::*", OpDef("fp.rs")),
         ("core::dialects::asm::*", OpDef("asm_ops.rs")),

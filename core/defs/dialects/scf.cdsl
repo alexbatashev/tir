@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{Bits, Cfg, Counter, IndexOrInt, Nodes};
+use ir::types::{Cfg, Counter, IndexOrInt, Nodes};
 
 pub let r#yield = op {
     signature: (values: ..Any) -> (),

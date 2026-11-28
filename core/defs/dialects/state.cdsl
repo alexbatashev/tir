@@ -1,5 +1,4 @@
 use std::core::*;
-use std::ir::State;
 
 pub let entry_state = op {
     signature: () -> (state: ..State),

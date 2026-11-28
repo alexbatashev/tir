@@ -1,7 +1,7 @@
 // Unit-test EqSat rules, rewrite collection, and memoized scalar/query tests.
 
 use std::core::*;
-use std::ir::{OperationId, OperationKind, ValueId};
+use tir::ir::types::ValueId;
 
 // Link live IR and EqSat tables by engine name (dev-dependency test crate).
 pub enum Expr {

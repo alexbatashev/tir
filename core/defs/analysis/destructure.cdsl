@@ -2,7 +2,7 @@
 
 use std::core::*;
 use analysis::cfg::output_table;
-use std::ir::{OperationId, ValueId};
+use ir::types::ValueId;
 use ir::{Arm, Binding, Control, Operand, Operation, Region, TypeCtor, TypeTerm, Value, Yield};
 use ir::scope::{CyclePath, DependsOn, ReaderAt, cycles, dependencies, readers};
 
