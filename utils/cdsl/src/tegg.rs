@@ -1034,6 +1034,25 @@ impl<'a> SchemaEnv<'a> {
                 let c = *arg_sorts.first()?;
                 Some((vec![c, s_i64], c))
             }
+            "vec-slice" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, s_i64, s_i64], c))
+            }
+            "vec-to-set" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                let s = self.find_container(ContainerKind::Set, &[elems[0]], expected_sort)?;
+                Some((vec![c], s))
+            }
+            "vec-filter-not" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                let s = arg_sorts
+                    .get(1)
+                    .copied()
+                    .or_else(|| self.find_container(ContainerKind::Set, &[elems[0]], None))?;
+                Some((vec![c, s], c))
+            }
             "vec-union" => {
                 let c = *arg_sorts.first()?;
                 Some((vec![c, c], c))
@@ -1065,6 +1084,17 @@ impl<'a> SchemaEnv<'a> {
                 let c = *arg_sorts.first()?;
                 let (_, elems) = self.container_elems(c)?;
                 Some((vec![c, s_i64], elems[0]))
+            }
+            "set-index" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], s_i64))
+            }
+            "set-to-vec" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                let v = self.find_container(ContainerKind::Vec, &[elems[0]], expected_sort)?;
+                Some((vec![c], v))
             }
             "set-insert" | "set-remove" => {
                 let c = *arg_sorts.first()?;
@@ -1178,6 +1208,15 @@ impl<'a> SchemaEnv<'a> {
                 let c = *arg_sorts.first()?;
                 let (_, elems) = self.container_elems(c)?;
                 Some((vec![c, elems[0]], c))
+            }
+            "map-union" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, c], c))
+            }
+            "dag-postorder" => {
+                let v = *arg_sorts.first()?;
+                let m = *arg_sorts.get(1)?;
+                Some((vec![v, m], v))
             }
             "map-length" => {
                 let c = *arg_sorts.first()?;
@@ -1316,10 +1355,24 @@ fn child_expected_sort(
         | "set-union"
         | "set-diff"
         | "set-intersect"
+        | "map-union"
         | "multiset-sum"
         | "multiset-subtract"
         | "multiset-subtract-swapped"
         | "multiset-intersection" => Some(c),
+        "vec-slice" => (arg_idx == 0).then_some(c),
+        "vec-filter-not" => match arg_idx {
+            0 => Some(c),
+            1 => env.find_container(ContainerKind::Set, &[elems[0]], None),
+            _ => None,
+        },
+        "vec-to-set" => env.find_container(ContainerKind::Vec, &[elems[0]], None),
+        "set-to-vec" => env.find_container(ContainerKind::Set, &[elems[0]], None),
+        "dag-postorder" => match arg_idx {
+            0 => Some(c),
+            1 => env.find_container(ContainerKind::Map, &[elems[0], c], None),
+            _ => None,
+        },
         "vec-push" | "set-insert" | "set-remove" | "multiset-insert" | "multiset-remove" => {
             if arg_idx == 0 {
                 Some(c)

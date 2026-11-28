@@ -912,3 +912,97 @@ pub let ext_rewrites = || -> List<Rewrite> { List(keep_same) };
     );
     assert!(ext_rs.contains("@cdsl:decl:.keep_left"), "{ext_rs}");
 }
+
+#[test]
+fn container_ordering_and_dag_postorder_run_on_eq_sorts() {
+    let mut checked = compile_source(
+        r#"
+use std::core::*;
+
+pub enum Op { Leaf, Left, Right, Root }
+
+let merge_sets: (Set<Op>, Set<Op>) -> Set<Op>;
+extract egglog merge_sets => "set-union";
+let merge_maps: (Map<Op, Vec<Op>>, Map<Op, Vec<Op>>) -> Map<Op, Vec<Op>>;
+extract egglog merge_maps => "map-union";
+
+pub let Group: Table<Int, Set<Op>, Merge::With(merge_sets)>;
+pub let Deps: Table<Int, Map<Op, Vec<Op>>, Merge::With(merge_maps)>;
+pub let Order: Table<Int, Vec<Op>, Merge::Unique>;
+pub let Slot: Table<Op, Int, Merge::Unique>;
+
+let seed_group: Rule(() -> (
+    Group(0, set_of(List(Op::Right))),
+    Group(0, set_of(List(Op::Leaf, Op::Left)))
+));
+let seed_deps: Rule(() -> (
+    Deps(0, map_of(List(Op::Root, vec2(Op::Left, Op::Right)))),
+    Deps(0, map_of(List(Op::Left, vec1(Op::Leaf)))),
+    Deps(0, map_of(List(Op::Right, vec1(Op::Leaf))))
+));
+let compute<g, m>: Rule((Group(0, g), Deps(0, m)) -> (
+    Order(0, dag_postorder(vec1(Op::Root), m)),
+    Order(1, vec_filter_not(dag_postorder(vec1(Op::Root), m), set_of(List(Op::Leaf)))),
+    Slot(Op::Leaf, set_index(g, Op::Leaf)),
+    Slot(Op::Left, set_index(g, Op::Left)),
+    Slot(Op::Right, set_index(g, Op::Right))
+));
+
+pub let run: Schedule = Schedule::Seq(List(
+    Schedule::Once(List(seed_group, seed_deps)),
+    Schedule::Once(List(compute))
+));
+"#,
+    )
+    .unwrap();
+    let ml = checked
+        .erase_for_mode(None, tir_cdsl::erase::EraseMode::Program)
+        .unwrap();
+    let bundle = ml
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            tir_cdsl::erase::MlDecl::ProgramBundle(b) => Some(b),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut engine = EGraph::default();
+    let db = engine.database_mut();
+    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
+    let mut program = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+    let sched = match &bundle.schedules[0].schedule {
+        tir_cdsl::tegg::IrSchedule::Seq(steps) => Schedule::seq(steps.iter().map(|s| match s {
+            tir_cdsl::tegg::IrSchedule::Run(rs, 1) => Schedule::run(rs),
+            other => panic!("unexpected step: {other:?}"),
+        })),
+        other => panic!("unexpected schedule: {other:?}"),
+    };
+    program.run(db, &sched, &[]).unwrap();
+
+    let order_tbl = db.table("Order").unwrap();
+    let full = db.lookup(order_tbl, &[db.base(0_i64)]).unwrap();
+    let filtered = db.lookup(order_tbl, &[db.base(1_i64)]).unwrap();
+    let leaf = db.entry(db.table("Op::Leaf").unwrap(), &[]).unwrap();
+    let left = db.entry(db.table("Op::Left").unwrap(), &[]).unwrap();
+    let right = db.entry(db.table("Op::Right").unwrap(), &[]).unwrap();
+    let root = db.entry(db.table("Op::Root").unwrap(), &[]).unwrap();
+
+    let full_vec = db
+        .container_value::<tir_egglog::sort::VecContainer>(full)
+        .unwrap();
+    assert_eq!(full_vec.data, vec![leaf, left, right, root]);
+
+    let filtered_vec = db
+        .container_value::<tir_egglog::sort::VecContainer>(filtered)
+        .unwrap();
+    assert_eq!(filtered_vec.data, vec![left, right, root]);
+
+    let slot_tbl = db.table("Slot").unwrap();
+    let mut slots: Vec<i64> = [leaf, left, right]
+        .into_iter()
+        .map(|op| db.base_value::<i64>(db.lookup(slot_tbl, &[op]).unwrap()))
+        .collect();
+    slots.sort_unstable();
+    assert_eq!(slots, vec![0, 1, 2]);
+}

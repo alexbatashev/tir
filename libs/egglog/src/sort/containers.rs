@@ -8,10 +8,12 @@
 //! arguments given.
 
 use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use tir_adt::FxBuildHasher;
 
 use super::{Presort, Sort, VARIADIC, prim};
 use crate::ast::{Expr, Literal, Span};
@@ -378,6 +380,13 @@ fn register_vec(sort: &Collection<VecKind>, db: &mut Database) {
         data.remove(at);
         put::<VecKind>(ctx, data, ids)
     });
+    prim!(db, "vec-slice", [c, i, i] -> c, |ctx; xs: Value, start: i64, end: i64| {
+        let data = get::<VecKind>(ctx, xs)?.data;
+        let len = data.len();
+        let start = usize::try_from(start.max(0)).unwrap_or(len).min(len);
+        let end = usize::try_from(end.max(0)).unwrap_or(len).min(len).max(start);
+        put::<VecKind>(ctx, data[start..end].to_vec(), ids)
+    });
     if sort.element().is_eq_sort() {
         let write = crate::WriteState::valid_contexts();
         prim!(db, "vec-union", [c, c] -> c, in write, |ctx; xs: Value, ys: Value| {
@@ -395,6 +404,15 @@ fn register_vec(sort: &Collection<VecKind>, db: &mut Database) {
             put::<VecKind>(ctx, data, ids)
         });
     }
+    let matching_sets: Vec<Arc<SetSort>> = db
+        .schema()
+        .sorts()
+        .filter_map(|(_, s)| downcast::<SetSort>(s.arcsort()))
+        .filter(|set| set.element().name() == sort.element().name())
+        .collect();
+    for set in matching_sets {
+        register_vec_set_pair(db, sort, &set);
+    }
 }
 
 #[rustfmt::skip]
@@ -404,6 +422,9 @@ fn register_set(sort: &Collection<SetKind>, db: &mut Database) {
     prim!(db, "singleton", [e] -> c, |ctx; item: Value| put::<SetKind>(ctx, vec![item], ids));
     prim!(db, "set-empty", [] -> c, |ctx;| put::<SetKind>(ctx, Vec::new(), ids));
     prim!(db, "set-get", [c, i] -> e, |ctx; xs: Value, at: i64| get::<SetKind>(ctx, xs)?.data.get(usize::try_from(at).ok()?).copied());
+    prim!(db, "set-index", [c, e] -> i, |ctx; xs: Value, x: Value| {
+        get::<SetKind>(ctx, xs)?.data.binary_search(&x).ok().and_then(|pos| i64::try_from(pos).ok())
+    });
     prim!(db, "set-insert", [c, e] -> c, |ctx; xs: Value, x: Value| {
         let data = [get::<SetKind>(ctx, xs)?.data, vec![x]].concat();
         put::<SetKind>(ctx, data, ids)
@@ -429,6 +450,28 @@ fn register_set(sort: &Collection<SetKind>, db: &mut Database) {
             put::<SetKind>(ctx, data, ids)
         });
     }
+    let matching_vecs: Vec<Arc<VecSort>> = db
+        .schema()
+        .sorts()
+        .filter_map(|(_, s)| downcast::<VecSort>(s.arcsort()))
+        .filter(|vec| vec.element().name() == sort.element().name())
+        .collect();
+    for vec in matching_vecs {
+        register_vec_set_pair(db, &vec, sort);
+    }
+}
+
+#[rustfmt::skip]
+fn register_vec_set_pair(db: &mut Database, vec: &VecSort, set: &SetSort) {
+    let (v, v_ids) = (Sorts::of(vec, db).c, vec.ids());
+    let (s, s_ids) = (Sorts::of(set, db).c, set.ids());
+    prim!(db, "set-to-vec", [s] -> v, |ctx; xs: Value| put::<VecKind>(ctx, get::<SetKind>(ctx, xs)?.data, v_ids));
+    prim!(db, "vec-to-set", [v] -> s, |ctx; xs: Value| put::<SetKind>(ctx, get::<VecKind>(ctx, xs)?.data, s_ids));
+    prim!(db, "vec-filter-not", [v, s] -> v, |ctx; xs: Value, drop: Value| {
+        let (mut data, drop) = (get::<VecKind>(ctx, xs)?.data, get::<SetKind>(ctx, drop)?.data);
+        data.retain(|x| drop.binary_search(x).is_err());
+        put::<VecKind>(ctx, data, v_ids)
+    });
 }
 
 // The key-value pairs of a map container.
@@ -453,9 +496,54 @@ fn register_map(sort: &Collection<MapKind>, db: &mut Database) {
         let data = pairs(&get::<MapKind>(ctx, xs)?).filter(|kv| kv.0 != key).flat_map(|kv| [kv.0, kv.1]).collect();
         put::<MapKind>(ctx, data, ids)
     });
+    prim!(db, "map-union", [c, c] -> c, |ctx; xs: Value, ys: Value| {
+        let data = [get::<MapKind>(ctx, xs)?.data, get::<MapKind>(ctx, ys)?.data].concat();
+        put::<MapKind>(ctx, data, ids)
+    });
     prim!(db, "map-length", [c] -> i, |ctx; xs: Value| i64::try_from(get::<MapKind>(ctx, xs)?.data.len() / 2).ok());
     prim!(db, "map-contains", [c, k] -> u, |ctx; xs: Value, key: Value| pairs(&get::<MapKind>(ctx, xs)?).any(|kv| kv.0 == key).then_some(()));
     prim!(db, "map-not-contains", [c, k] -> u, |ctx; xs: Value, key: Value| (!pairs(&get::<MapKind>(ctx, xs)?).any(|kv| kv.0 == key)).then_some(()));
+    if let Some(vec_sort) = downcast::<VecSort>(&sort.value())
+        && vec_sort.element().name() == sort.key().name()
+    {
+        let vec_ids = vec_sort.ids();
+        prim!(db, "dag-postorder", [v, c] -> v, |ctx; roots: Value, edges: Value| {
+            let roots = get::<VecKind>(ctx, roots)?.data;
+            let map = get::<MapKind>(ctx, edges)?;
+            let mut adj: HashMap<Value, Vec<Value>, FxBuildHasher> = HashMap::default();
+            for (node, deps_val) in pairs(&map) {
+                adj.insert(node, get::<VecKind>(ctx, deps_val)?.data);
+            }
+            let mut state: HashMap<Value, u8, FxBuildHasher> = HashMap::default();
+            let mut out = Vec::new();
+            for root in roots {
+                if state.get(&root) == Some(&2) {
+                    continue;
+                }
+                let mut stack = vec![(root, 0usize)];
+                state.insert(root, 1);
+                while let Some((node, idx)) = stack.last_mut() {
+                    let cur = *node;
+                    if let Some(dep) = adj.get(&cur).and_then(|deps| deps.get(*idx).copied()) {
+                        *idx += 1;
+                        match state.get(&dep).copied() {
+                            Some(2) => {}
+                            Some(1) => return None,
+                            _ => {
+                                state.insert(dep, 1);
+                                stack.push((dep, 0));
+                            }
+                        }
+                    } else {
+                        stack.pop();
+                        state.insert(cur, 2);
+                        out.push(cur);
+                    }
+                }
+            }
+            put::<VecKind>(ctx, out, vec_ids)
+        });
+    }
 }
 
 #[rustfmt::skip]
