@@ -11,9 +11,6 @@ use ir::{
 };
 use values::Expr;
 
-let merge_op_sets: (Set<OperationId>, Set<OperationId>) -> Set<OperationId>;
-extract egglog merge_op_sets => "set-union";
-
 pub enum Domain {
     Root(RegionId),
     ArmBody(Domain, RegionId),
@@ -50,7 +47,7 @@ let ControlOp: Relation<OperationId>;
 let DefRegion: Relation<(ValueId, RegionId)>;
 let StateTy: Relation<TypeId>;
 let Rank: Table<OperationId, Int, Merge::Max>;
-let RankGroup: Table<(Domain, Int), Set<OperationId>, Merge::With(merge_op_sets)>;
+let RankGroup: Table<(Domain, Int), Set<OperationId>, Merge::With(set_merge)>;
 let Placed: Relation<(Domain, OperationId)>;
 let Before: Relation<(Domain, OperationId, OperationId)>;
 let Middle: Relation<(Domain, OperationId, OperationId)>;

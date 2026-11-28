@@ -13,15 +13,6 @@ use ir::{
 use ir::scope::{CyclePath, DependsOn, ReaderAt, cycles, dependencies, readers};
 use values::{Expr, Node};
 
-let merge_int_sets: (Set<Int>, Set<Int>) -> Set<Int>;
-extract egglog merge_int_sets => "set-union";
-let merge_op_sets: (Set<OperationId>, Set<OperationId>) -> Set<OperationId>;
-extract egglog merge_op_sets => "set-union";
-let merge_reg_sets: (Set<RegionId>, Set<RegionId>) -> Set<RegionId>;
-extract egglog merge_reg_sets => "set-union";
-let merge_val_sets: (Set<ValueId>, Set<ValueId>) -> Set<ValueId>;
-extract egglog merge_val_sets => "set-union";
-
 // ── Public pass entry & diagnostic tables ────────────────────────────────────
 
 pub let TargetRoot: Relation<OperationId>;
@@ -109,7 +100,7 @@ let CapturedGraphOp: Relation<(RegionId, OperationId)>;
 let DeferredArmInput: Relation<(RegionId, OperationId)>;
 let EagerGraphRead: Relation<(RegionId, OperationId)>;
 let FeedbackCapture: Relation<(RegionId, OperationId)>;
-let FeedbackOwnerSet: Table<(RegionId, OperationId), Set<RegionId>, Merge::With(merge_reg_sets)>;
+let FeedbackOwnerSet: Table<(RegionId, OperationId), Set<RegionId>, Merge::With(set_merge)>;
 let FeedbackOwner: Relation<(RegionId, OperationId, RegionId)>;
 let GraphFeedbackCapture: Relation<(OperationId, Int, OperationId, Bool)>;
 let DelayedGraphOp: Relation<OperationId>;
@@ -120,37 +111,27 @@ let HasCache: Relation<OperationId>;
 let HasFeedbackBody: Relation<(OperationId, RegionId)>;
 let HasExitBody: Relation<RegionId>;
 
-let ScopeOpItem: Relation<(Scope, Int, OperationId)>;
-let ScopeNonEmpty: Relation<Scope>;
-let ScopeKeySet: Table<Scope, Set<Int>, Merge::With(merge_int_sets)>;
-let ScopeKeyGroup: Table<(Scope, Int), Set<OperationId>, Merge::With(merge_op_sets)>;
-let ScopeKeyPrefix: Relation<(Scope, Int, Int)>;
-let ScopeSeq: Relation<(Scope, Int, OperationId)>;
-let ScopeCount: Relation<(Scope, Int)>;
-
-let NeededPortSet: Table<RegionId, Set<Int>, Merge::With(merge_int_sets)>;
-let NeededResSet: Table<OperationId, Set<Int>, Merge::With(merge_int_sets)>;
-let ArmSlotSet: Table<OperationId, Set<Int>, Merge::With(merge_int_sets)>;
+let ScopeOps: Table<Scope, Map<Int, Set<OperationId>>, Merge::With(map_merge_sets)>;
+let NeededPortSet: Table<RegionId, Set<Int>, Merge::With(set_merge)>;
+let NeededResSet: Table<OperationId, Set<Int>, Merge::With(set_merge)>;
+let ArmSlotSet: Table<OperationId, Set<Int>, Merge::With(set_merge)>;
 let ArmSlot: Relation<(OperationId, Int, RegionId)>;
-let LiveInStateSet: Table<(RegionId, String), Set<ValueId>, Merge::With(merge_val_sets)>;
-let FuncRetSet: Table<(RegionId, Bool), Set<Int>, Merge::With(merge_int_sets)>;
-let HasFuncRet: Relation<(RegionId, Bool)>;
-let FuncRetCount: Relation<(RegionId, Bool, Int)>;
+let LiveInStateSet: Table<(RegionId, String), Set<ValueId>, Merge::With(set_merge)>;
+let FuncRetSet: Table<(RegionId, Bool), Set<Int>, Merge::With(set_merge)>;
 let FuncRetArg: Relation<(RegionId, Int, Scope, ValueId)>;
 
-let CapPayloadSet: Table<OperationId, Set<ValueId>, Merge::With(merge_val_sets)>;
+let CapPayloadSet: Table<OperationId, Set<ValueId>, Merge::With(set_merge)>;
 let CapPayloadSlot: Relation<(OperationId, Int, ValueId, TypeId)>;
-let CapPayloadCount: Relation<(OperationId, Int)>;
-let CapHeaderOffset: Relation<(OperationId, Int)>;
-let CapInitCount: Relation<(OperationId, Int)>;
-let FuncCtrlSet: Table<RegionId, Set<OperationId>, Merge::With(merge_op_sets)>;
+let CapMeta: Relation<(OperationId, Int, Int)>;
+let FuncCtrlSet: Table<RegionId, Set<OperationId>, Merge::With(set_merge)>;
 let CtrlBasePos: Relation<(OperationId, Int)>;
 
+let PartBlock: Relation<(RegionId, String, RegionId, Int)>;
 let ScopeEntryBlock: Relation<(Scope, BlockId)>;
 let ThetaTrueEntry: Relation<(OperationId, BlockId)>;
 let JoinBlock: Relation<(OperationId, BlockId)>;
-let SegmentBlock: Relation<(Scope, Int, BlockId)>;
-let SegmentPos: Relation<(Scope, Int, Int)>;
+let Segment: Relation<(Scope, Int, BlockId, Int)>;
+let StepOp: Relation<(Scope, Int, OperationId)>;
 let SegmentEndBlock: Relation<(Scope, BlockId, Int)>;
 let OpPlace: Relation<(OperationId, BlockId, Int)>;
 let OpScope: Relation<(OperationId, Scope, RegionId)>;
@@ -163,9 +144,7 @@ let MoveCfgOp: Relation<(OperationId, BlockId, Int, BlockId, Int)>;
 let StateBlock: Relation<(BlockId, Scope, RegionId, String, Int)>;
 let PortBlock: Relation<(BlockId, RegionId, Int)>;
 let BlockParam: Relation<(BlockId, Int, ValueId, TypeId)>;
-let BlockParamSet: Table<BlockId, Set<Int>, Merge::With(merge_int_sets)>;
-let HasBlockParam: Relation<BlockId>;
-let BlockParamCount: Relation<(BlockId, Int)>;
+let BlockParamSet: Table<BlockId, Set<Int>, Merge::With(set_merge)>;
 
 let CfgTerm: Relation<(BlockId, Int, OperationKind, Int, RegionId)>;
 let CfgTermPred: Relation<(BlockId, Scope, ValueId)>;
@@ -175,7 +154,7 @@ let EdgePassEntry: Relation<(BlockId, Int, Int, Scope, OperationId, RegionId)>;
 let EdgePassFeedback: Relation<(BlockId, Int, Int, Scope, RegionId)>;
 let EdgePassExits: Relation<(BlockId, Int, Scope, OperationId, RegionId)>;
 let EdgePassStates: Relation<(BlockId, Int, Int, Scope, RegionId, String)>;
-let EdgeArgOffset: Relation<(BlockId, Int, Int)>;
+let EdgeArityMap: Table<BlockId, Map<Int, Int>, Merge::With(map_merge)>;
 
 let ScopeParent: Relation<(Scope, Scope)>;
 let LocalRemap: Relation<(Scope, ValueId, ValueId)>;
@@ -410,7 +389,7 @@ let phase_captures = {
     ) -> CapturedGraphOp(home, node));
     let feedback<home, node, site, lop>: Rule((
         DeferredRead(home, node, site, "feedback"), ThetaGraph(home, site, lop)
-    ) -> (FeedbackOwnerSet(home, node, set_of(List(site))), FeedbackCapture(home, node)));
+    ) -> (FeedbackOwnerSet(home, node, set1(site)), FeedbackCapture(home, node)));
     let eager_y<home, node>: Rule(
         DeferredRead(home, node, home, "yield") -> EagerGraphRead(home, node)
     );
@@ -543,58 +522,56 @@ let phase_schedule = {
     let ex_exec<body, d, n>: Rule(GraphExecution(body, "exit", d, n) -> HasExitBody(body));
 
     let it_y<r, d, op>: Rule(
-        GraphExecution(r, "yield", d, op) -> ScopeOpItem(Scope::RegionPart(r, "yield"), d, op)
+        GraphExecution(r, "yield", d, op) -> ScopeOps(Scope::RegionPart(r, "yield"), map1(d, set1(op)))
     );
     let it_h<r, d, op>: Rule(
-        GraphExecution(r, "head", d, op) -> ScopeOpItem(Scope::RegionPart(r, "head"), d, op)
+        GraphExecution(r, "head", d, op) -> ScopeOps(Scope::RegionPart(r, "head"), map1(d, set1(op)))
     );
     let it_e<r, d, op>: Rule(
-        GraphExecution(r, "exit", d, op) -> ScopeOpItem(Scope::RegionPart(r, "exit"), d, op)
+        GraphExecution(r, "exit", d, op) -> ScopeOps(Scope::RegionPart(r, "exit"), map1(d, set1(op)))
     );
     let it_fb<r, d, op>: Rule(
         GraphExecution(r, "feedback", d, op)
-        -> ScopeOpItem(Scope::RegionPart(r, "feedback"), 1048576 + d, op)
+        -> ScopeOps(Scope::RegionPart(r, "feedback"), map1(1048576 + d, set1(op)))
     );
     let it_rep<t, body, pred, fb, d, op>: Rule((
         ActiveTheta(t, body, pred, fb), GraphFeedbackCapture(t, d, op, true)
-    ) -> ScopeOpItem(Scope::RegionPart(body, "feedback"), d, op));
+    ) -> ScopeOps(Scope::RegionPart(body, "feedback"), map1(d, set1(op))));
     let it_cm<t, d, op>: Rule(
-        GraphFeedbackCapture(t, d, op, false) -> ScopeOpItem(Scope::CacheMiss(t), d, op)
+        GraphFeedbackCapture(t, d, op, false) -> ScopeOps(Scope::CacheMiss(t), map1(d, set1(op)))
     );
 
-    let p_set<r, sl>: Rule(GraphNeededPort(r, sl) -> NeededPortSet(r, set_of(List(sl))));
-    let r_set<op, sl>: Rule(GraphNeededResult(op, sl) -> NeededResSet(op, set_of(List(sl))));
+    let p_set<r, sl>: Rule(GraphNeededPort(r, sl) -> NeededPortSet(r, set1(sl)));
+    let r_set<op, sl>: Rule(GraphNeededResult(op, sl) -> NeededResSet(op, set1(sl)));
     let a_set<g, sel, fb, def, key, arm, mode, rsl, en>: Rule((
         ActiveGamma(g, sel, fb), Arm(g, def, key, arm), Region(arm, mode, OptOp::Some(g), rsl, en)
-    ) -> ArmSlotSet(g, set_of(List(rsl))));
-    let l_set<r, part, v>: Rule(
-        GraphLiveInState(r, part, v) -> LiveInStateSet(r, part, set_of(List(v)))
+    ) -> ArmSlotSet(g, set1(rsl)));
+    let l_set<r, part, v>: Rule(GraphLiveInState(r, part, v) -> LiveInStateSet(r, part, set1(v)));
+    let ret_seed<f, r>: Rule(
+        ActiveFunc(f, r) -> (FuncRetSet(r, false, set_empty()), FuncRetSet(r, true, set_empty()))
     );
     let rv_set<f, r, en, sl, v, ty>: Rule((
         ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
         YieldVal(r, sl, v), ValTy(v, ty), !StateTypeId(ty)
-    ) -> (FuncRetSet(r, false, set_of(List(sl))), HasFuncRet(r, false)));
+    ) -> FuncRetSet(r, false, set1(sl)));
     let rs_set<f, r, en, sl, v, ty>: Rule((
         ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
         YieldVal(r, sl, v), ValTy(v, ty), StateTypeId(ty)
-    ) -> (FuncRetSet(r, true, set_of(List(sl))), HasFuncRet(r, true)));
+    ) -> FuncRetSet(r, true, set1(sl)));
     let c_set<op, fb>: Rule((
         GraphActiveControl(op), CtrlFuncBody(op, fb)
-    ) -> FuncCtrlSet(fb, set_of(List(op))));
+    ) -> FuncCtrlSet(fb, set1(op)));
+    let cp_seed<t, body, pred, fb>: Rule(
+        ActiveTheta(t, body, pred, fb) -> CapPayloadSet(t, set_empty())
+    );
     let cp_set<t, d, op, rsl, v>: Rule((
         GraphFeedbackCapture(t, d, op, false), GraphNeededResult(op, rsl), ValDef(v, op, rsl)
-    ) -> CapPayloadSet(t, set_of(List(v))));
+    ) -> CapPayloadSet(t, set1(v)));
 
-    let grp_it<s, k, op>: Rule(ScopeOpItem(s, k, op) -> (
-        ScopeNonEmpty(s), ScopeKeySet(s, set_of(List(k))), ScopeKeyGroup(s, k, set_of(List(op)))
-    ));
     let a_slot<g, sel, fb, def, key, arm, mode, rsl, en, s>: Rule((
         ActiveGamma(g, sel, fb), Arm(g, def, key, arm),
         Region(arm, mode, OptOp::Some(g), rsl, en), ArmSlotSet(g, s)
     ) -> ArmSlot(g, set_index(s, rsl), arm));
-    let ret_cnt<r, is_st, s>: Rule(FuncRetSet(r, is_st, s) -> FuncRetCount(r, is_st, set_length(s)));
-    let ret_z0<f, r>: Rule((ActiveFunc(f, r), !HasFuncRet(r, false)) -> FuncRetCount(r, false, 0));
-    let ret_z1<f, r>: Rule((ActiveFunc(f, r), !HasFuncRet(r, true)) -> FuncRetCount(r, true, 0));
     let c_base<op, fb, s>: Rule((
         GraphActiveControl(op), CtrlFuncBody(op, fb), FuncCtrlSet(fb, s)
     ) -> CtrlBasePos(op, 100000 + (set_index(s, op) * 1000)));
@@ -602,65 +579,43 @@ let phase_schedule = {
         GraphFeedbackCapture(t, d, op, false), GraphNeededResult(op, rsl),
         ValDef(v, op, rsl), ValTy(v, ty), CapPayloadSet(t, pset)
     ) -> CapPayloadSlot(t, set_index(pset, v), v, ty));
-    let cp_cnt<t, pset>: Rule(CapPayloadSet(t, pset) -> (
-        CapPayloadCount(t, set_length(pset)),
-        CapHeaderOffset(t, 1 + set_length(pset)),
-        CapInitCount(t, 2 + set_length(pset))
-    ));
-    let cp_zero<t, body, pred, fb>: Rule((
+    let cp_cached<t, pset>: Rule((
+        HasCache(t), CapPayloadSet(t, pset)
+    ) -> CapMeta(t, 1 + set_length(pset), 2 + set_length(pset)));
+    let cp_uncached<t, body, pred, fb>: Rule((
         ActiveTheta(t, body, pred, fb), !HasCache(t)
-    ) -> (CapPayloadCount(t, 0), CapHeaderOffset(t, 0), CapInitCount(t, 0)));
-
-    let p_start<s, ks>: Rule(ScopeKeySet(s, ks) -> ScopeKeyPrefix(s, 0, 0));
-    let p_step<s, idx, off, ks, grp>: Rule((
-        ScopeKeyPrefix(s, idx, off), ScopeKeySet(s, ks), less(idx, set_length(ks)) == true,
-        ScopeKeyGroup(s, set_get(ks, idx), grp)
-    ) -> ScopeKeyPrefix(s, idx + 1, off + set_length(grp)));
-    let seq<s, k, op, ks, off, grp>: Rule((
-        ScopeOpItem(s, k, op), ScopeKeySet(s, ks),
-        ScopeKeyPrefix(s, set_index(ks, k), off), ScopeKeyGroup(s, k, grp)
-    ) -> ScopeSeq(s, off + set_index(grp, op), op));
-    let cnt<s, ks, total>: Rule((
-        ScopeKeySet(s, ks), ScopeKeyPrefix(s, set_length(ks), total)
-    ) -> ScopeCount(s, total));
+    ) -> CapMeta(t, 0, 0));
 
     Schedule::Seq(List(
         Schedule::Once(List(
             fb_exec, ex_exec, it_y, it_h, it_e, it_fb, it_rep, it_cm,
-            p_set, r_set, a_set, l_set, rv_set, rs_set, c_set, cp_set
+            p_set, r_set, a_set, l_set, ret_seed, rv_set, rs_set, c_set, cp_seed, cp_set
         )),
-        Schedule::Once(List(
-            grp_it, a_slot, ret_cnt, ret_z0, ret_z1, c_base, cp_slot, cp_cnt, cp_zero
-        )),
-        Schedule::Saturate(List(p_start, p_step)),
-        Schedule::Once(List(seq, cnt))
+        Schedule::Once(List(a_slot, c_base, cp_slot, cp_cached, cp_uncached))
     ))
 };
 
 let phase_blocks_and_segments = {
     let b_fn<f, r, en>: Rule((
         ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en)
-    ) -> (
-        ScopeEntryBlock(Scope::RegionPart(r, "yield"), DestrBlock(BlockKey::PartEntry(r, "yield"))),
-        Block(DestrBlock(BlockKey::PartEntry(r, "yield")), OptRegion::Some(r), 0)
-    ));
+    ) -> PartBlock(r, "yield", r, 0));
     let b_arm<g, idx, arm, fb, base>: Rule((
         ArmSlot(g, idx, arm), RecoveryRegion(arm, fb), CtrlBasePos(g, base)
-    ) -> (
-        ScopeEntryBlock(Scope::RegionPart(arm, "yield"), DestrBlock(BlockKey::PartEntry(arm, "yield"))),
-        Block(DestrBlock(BlockKey::PartEntry(arm, "yield")), OptRegion::Some(fb), base + 10 + (idx * 10))
-    ));
+    ) -> PartBlock(arm, "yield", fb, base + 10 + (idx * 10)));
     let b_hdr<t, body, pred, fb, base>: Rule((
         ActiveTheta(t, body, pred, fb), CtrlBasePos(t, base)
-    ) -> (
-        ScopeEntryBlock(Scope::RegionPart(body, "head"), DestrBlock(BlockKey::PartEntry(body, "head"))),
-        Block(DestrBlock(BlockKey::PartEntry(body, "head")), OptRegion::Some(fb), base + 10)
-    ));
+    ) -> PartBlock(body, "head", fb, base + 10));
     let b_fb<t, body, pred, fb, base>: Rule((
         ActiveTheta(t, body, pred, fb), HasFeedbackBody(t, body), CtrlBasePos(t, base)
-    ) -> (
-        ScopeEntryBlock(Scope::RegionPart(body, "feedback"), DestrBlock(BlockKey::PartEntry(body, "feedback"))),
-        Block(DestrBlock(BlockKey::PartEntry(body, "feedback")), OptRegion::Some(fb), base + 40)
+    ) -> PartBlock(body, "feedback", fb, base + 40));
+    let b_ex<t, body, pred, fb, base>: Rule((
+        ActiveTheta(t, body, pred, fb), HasExitBody(body), CtrlBasePos(t, base)
+    ) -> PartBlock(body, "exit", fb, base + 50));
+
+    let alloc_part<reg, part, fb, ord>: Rule(PartBlock(reg, part, fb, ord) -> (
+        ScopeEntryBlock(Scope::RegionPart(reg, part), DestrBlock(BlockKey::PartEntry(reg, part))),
+        Block(DestrBlock(BlockKey::PartEntry(reg, part)), OptRegion::Some(fb), ord),
+        ScopeOps(Scope::RegionPart(reg, part), map_empty())
     ));
     let b_cache<t, body, pred, fb, base>: Rule((
         ActiveTheta(t, body, pred, fb), HasCache(t), CtrlBasePos(t, base)
@@ -668,17 +623,12 @@ let phase_blocks_and_segments = {
         Block(DestrBlock(BlockKey::CacheCheck(t)), OptRegion::Some(fb), base + 20),
         ThetaTrueEntry(t, DestrBlock(BlockKey::CacheCheck(t))),
         ScopeEntryBlock(Scope::CacheMiss(t), DestrBlock(BlockKey::CacheMiss(t))),
-        Block(DestrBlock(BlockKey::CacheMiss(t)), OptRegion::Some(fb), base + 30)
+        Block(DestrBlock(BlockKey::CacheMiss(t)), OptRegion::Some(fb), base + 30),
+        ScopeOps(Scope::CacheMiss(t), map_empty())
     ));
     let te_unc<t, body, pred, fb>: Rule((
         ActiveTheta(t, body, pred, fb), !HasCache(t), HasFeedbackBody(t, body)
     ) -> ThetaTrueEntry(t, DestrBlock(BlockKey::PartEntry(body, "feedback"))));
-    let b_ex<t, body, pred, fb, base>: Rule((
-        ActiveTheta(t, body, pred, fb), HasExitBody(body), CtrlBasePos(t, base)
-    ) -> (
-        ScopeEntryBlock(Scope::RegionPart(body, "exit"), DestrBlock(BlockKey::PartEntry(body, "exit"))),
-        Block(DestrBlock(BlockKey::PartEntry(body, "exit")), OptRegion::Some(fb), base + 50)
-    ));
     let b_join<op, fb, base>: Rule((
         GraphActiveControl(op), CtrlFuncBody(op, fb), CtrlBasePos(op, base)
     ) -> (
@@ -694,15 +644,16 @@ let phase_blocks_and_segments = {
         less(cpos, pos) == true
     ) -> (PrevCfgCtrl(blk, pos, cpos), HasPrevCfgCtrl(blk, pos)));
 
-    let s_start<s, blk>: Rule(ScopeEntryBlock(s, blk) -> (SegmentBlock(s, 0, blk), SegmentPos(s, 0, 0)));
+    let s_start<s, blk>: Rule(ScopeEntryBlock(s, blk) -> Segment(s, 0, blk, 0));
+    let s_step<s, i, ops, blk, p>: Rule((
+        Segment(s, i, blk, p), ScopeOps(s, ops), less(i, map_sets_total(ops)) == true
+    ) -> StepOp(s, i, map_sets_get(ops, i)));
     let s_plain<s, i, op, blk, p, home>: Rule((
-        ScopeSeq(s, i, op), !GraphControlOp(op), OpHome(op, home),
-        SegmentBlock(s, i, blk), SegmentPos(s, i, p)
-    ) -> (SegmentBlock(s, i + 1, blk), SegmentPos(s, i + 1, p + 1), OpPlace(op, blk, p), OpScope(op, s, home)));
+        StepOp(s, i, op), !GraphControlOp(op), OpHome(op, home), Segment(s, i, blk, p)
+    ) -> (Segment(s, i + 1, blk, p + 1), OpPlace(op, blk, p), OpScope(op, s, home)));
     let s_ctrl<s, i, op, blk, p, jblk>: Rule((
-        ScopeSeq(s, i, op), GraphControlOp(op), SegmentBlock(s, i, blk),
-        SegmentPos(s, i, p), JoinBlock(op, jblk)
-    ) -> (SegmentBlock(s, i + 1, jblk), SegmentPos(s, i + 1, 0), CtrlSite(op, s, blk, p)));
+        StepOp(s, i, op), GraphControlOp(op), Segment(s, i, blk, p), JoinBlock(op, jblk)
+    ) -> (Segment(s, i + 1, jblk, 0), CtrlSite(op, s, blk, p)));
     let s_cfg0<blk, pos, op>: Rule((
         CtrlInCfgBlock(blk, pos, op), !HasPrevCfgCtrl(blk, pos)
     ) -> CtrlSite(op, Scope::CfgBlock(blk), blk, pos));
@@ -715,16 +666,15 @@ let phase_blocks_and_segments = {
         PrevCfgCtrl(blk, pos, ppos), CtrlInCfgBlock(blk, ppos, pctrl), JoinBlock(pctrl, jblk)
     ) -> MoveCfgOp(op, blk, pos, jblk, (pos - ppos) - 1));
 
-    let e_empty<s, blk>: Rule((ScopeEntryBlock(s, blk), !ScopeNonEmpty(s)) -> SegmentEndBlock(s, blk, 0));
-    let e_nonempty<s, n, blk, pos>: Rule((
-        ScopeCount(s, n), SegmentBlock(s, n, blk), SegmentPos(s, n, pos)
+    let e_end<s, ops, blk, pos>: Rule((
+        ScopeOps(s, ops), Segment(s, map_sets_total(ops), blk, pos)
     ) -> SegmentEndBlock(s, blk, pos));
 
     Schedule::Seq(List(
-        Schedule::Once(List(b_fn, b_arm, b_hdr, b_fb, b_cache, te_unc, b_ex, b_join, c_cfg)),
-        Schedule::Once(List(prev_c)),
-        Schedule::Saturate(List(s_start, s_plain, s_ctrl, s_cfg0, s_cfgn, s_tail)),
-        Schedule::Once(List(e_empty, e_nonempty))
+        Schedule::Once(List(b_fn, b_arm, b_hdr, b_fb, b_ex, b_cache, te_unc, b_join, c_cfg)),
+        Schedule::Once(List(alloc_part, prev_c)),
+        Schedule::Saturate(List(s_start, s_step, s_plain, s_ctrl, s_cfg0, s_cfgn, s_tail)),
+        Schedule::Once(List(e_end))
     ))
 };
 
@@ -739,9 +689,9 @@ let phase_topology = {
     let p_arm<g, idx, arm, blk>: Rule((
         ArmSlot(g, idx, arm), ScopeEntryBlock(Scope::RegionPart(arm, "yield"), blk)
     ) -> PortBlock(blk, arm, 0));
-    let p_hdr<t, body, pred, fb, blk, off>: Rule((
+    let p_hdr<t, body, pred, fb, blk, off, c_cnt>: Rule((
         ActiveTheta(t, body, pred, fb),
-        ScopeEntryBlock(Scope::RegionPart(body, "head"), blk), CapHeaderOffset(t, off)
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), blk), CapMeta(t, off, c_cnt)
     ) -> PortBlock(blk, body, off));
     let p_hdr_flag<t, body, pred, fb, blk, i1>: Rule((
         ActiveTheta(t, body, pred, fb), HasCache(t),
@@ -764,10 +714,10 @@ let phase_topology = {
         GraphNeededResult(op, sl), ValDef(v, op, sl), ValTy(v, ty)
     ) -> BlockParam(jblk, set_index(rset, sl), v, ty));
 
-    let sb_fb<t, body, pred, fb, blk, p_cnt>: Rule((
+    let sb_fb<t, body, pred, fb, blk, pset>: Rule((
         ActiveTheta(t, body, pred, fb),
-        ScopeEntryBlock(Scope::RegionPart(body, "feedback"), blk), CapPayloadCount(t, p_cnt)
-    ) -> StateBlock(blk, Scope::RegionPart(body, "feedback"), body, "feedback", p_cnt));
+        ScopeEntryBlock(Scope::RegionPart(body, "feedback"), blk), CapPayloadSet(t, pset)
+    ) -> StateBlock(blk, Scope::RegionPart(body, "feedback"), body, "feedback", set_length(pset)));
     let sb_ex<t, body, pred, fb, blk>: Rule((
         ActiveTheta(t, body, pred, fb), ScopeEntryBlock(Scope::RegionPart(body, "exit"), blk)
     ) -> StateBlock(blk, Scope::RegionPart(body, "exit"), body, "exit", 0));
@@ -807,10 +757,9 @@ let phase_topology = {
     ));
 
     // Theta entry & header dispatch
-    let th_in<t, body, pred, fb, s, blk, pos, hdr, c_cnt, off>: Rule((
+    let th_in<t, body, pred, fb, s, blk, pos, hdr, off, c_cnt>: Rule((
         ActiveTheta(t, body, pred, fb), CtrlSite(t, s, blk, pos),
-        CapInitCount(t, c_cnt), CapHeaderOffset(t, off),
-        ScopeEntryBlock(Scope::RegionPart(body, "head"), hdr)
+        CapMeta(t, off, c_cnt), ScopeEntryBlock(Scope::RegionPart(body, "head"), hdr)
     ) -> (
         CfgTerm(blk, pos + c_cnt, dialects::cfg::br.kind, 0, fb), CfgEdge(blk, 0, hdr),
         EdgePassEntry(blk, 0, off, s, t, body)
@@ -861,8 +810,8 @@ let phase_topology = {
     ));
 
     // Theta feedback & exit ends (shared across cached and uncached loops)
-    let th_fb_end<t, body, pred, fb, eblk, epos, hdr, off>: Rule((
-        ActiveTheta(t, body, pred, fb), CapHeaderOffset(t, off),
+    let th_fb_end<t, body, pred, fb, eblk, epos, hdr, off, c_cnt>: Rule((
+        ActiveTheta(t, body, pred, fb), CapMeta(t, off, c_cnt),
         SegmentEndBlock(Scope::RegionPart(body, "feedback"), eblk, epos),
         ScopeEntryBlock(Scope::RegionPart(body, "head"), hdr)
     ) -> (
@@ -887,15 +836,15 @@ let phase_topology = {
     ));
 
     // Theta capture cache overlay: CacheCheck -> feedback | (CacheMiss -> feedback)
-    let cc_cond<t, body, pred, fb, miss, fblk, p_cnt>: Rule((
-        ActiveTheta(t, body, pred, fb), HasCache(t), CapPayloadCount(t, p_cnt),
+    let cc_cond<t, body, pred, fb, miss, fblk, pset>: Rule((
+        ActiveTheta(t, body, pred, fb), HasCache(t), CapPayloadSet(t, pset),
         ScopeEntryBlock(Scope::CacheMiss(t), miss),
         ScopeEntryBlock(Scope::RegionPart(body, "feedback"), fblk)
     ) -> (
         CfgTerm(DestrBlock(BlockKey::CacheCheck(t)), 0, dialects::cfg::cond_br.kind, 1, fb),
         CfgTermPred(DestrBlock(BlockKey::CacheCheck(t)), Scope::Raw, DestrVal(ValueKey::CacheFlagArg(t))),
         CfgEdge(DestrBlock(BlockKey::CacheCheck(t)), 0, fblk),
-        EdgePassStates(DestrBlock(BlockKey::CacheCheck(t)), 0, p_cnt, Scope::CacheCheck(t), body, "feedback"),
+        EdgePassStates(DestrBlock(BlockKey::CacheCheck(t)), 0, set_length(pset), Scope::CacheCheck(t), body, "feedback"),
         CfgEdge(DestrBlock(BlockKey::CacheCheck(t)), 1, miss),
         EdgePassStates(DestrBlock(BlockKey::CacheCheck(t)), 1, 0, Scope::CacheCheck(t), body, "feedback")
     ));
@@ -903,13 +852,13 @@ let phase_topology = {
         CapPayloadSlot(t, p_idx, rv, ty)
         -> CfgEdgeArg(DestrBlock(BlockKey::CacheCheck(t)), 0, p_idx, Scope::Raw, DestrVal(ValueKey::CachePayloadHdr(t, rv)))
     );
-    let cm_br<t, body, pred, fb, mend, mpos, fblk, p_cnt>: Rule((
-        ActiveTheta(t, body, pred, fb), HasCache(t), CapPayloadCount(t, p_cnt),
+    let cm_br<t, body, pred, fb, mend, mpos, fblk, pset>: Rule((
+        ActiveTheta(t, body, pred, fb), HasCache(t), CapPayloadSet(t, pset),
         SegmentEndBlock(Scope::CacheMiss(t), mend, mpos),
         ScopeEntryBlock(Scope::RegionPart(body, "feedback"), fblk)
     ) -> (
         CfgTerm(mend, mpos, dialects::cfg::br.kind, 0, fb), CfgEdge(mend, 0, fblk),
-        EdgePassStates(mend, 0, p_cnt, Scope::CacheMiss(t), body, "feedback")
+        EdgePassStates(mend, 0, set_length(pset), Scope::CacheMiss(t), body, "feedback")
     ));
     let cm_pay<t, mend, mpos, p_idx, rv, ty>: Rule((
         SegmentEndBlock(Scope::CacheMiss(t), mend, mpos), CapPayloadSlot(t, p_idx, rv, ty)
@@ -920,11 +869,11 @@ let phase_topology = {
         ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
         FuncRetSet(r, false, vset), YieldVal(r, sl, v), ValTy(v, ty), !StateTypeId(ty)
     ) -> FuncRetArg(r, set_index(vset, sl), Scope::RegionPart(r, "yield"), v));
-    let ret_st<f, r, en, vcnt, sset, sl, v, ty>: Rule((
+    let ret_st<f, r, en, vset, sset, sl, v, ty>: Rule((
         ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
-        FuncRetCount(r, false, vcnt), FuncRetSet(r, true, sset),
+        FuncRetSet(r, false, vset), FuncRetSet(r, true, sset),
         YieldVal(r, sl, v), ValTy(v, ty), StateTypeId(ty)
-    ) -> FuncRetArg(r, vcnt + set_index(sset, sl), Scope::RegionPart(r, "yield"), v));
+    ) -> FuncRetArg(r, set_length(vset) + set_index(sset, sl), Scope::RegionPart(r, "yield"), v));
 
     Schedule::Once(List(
         p_fn, p_arm, p_hdr, p_hdr_flag, p_hdr_pay, p_fb_pay, p_join,
@@ -966,8 +915,9 @@ let phase_expand_and_resolve = {
         LiveInStateSet(body, part, lset), GraphLiveInState(body, part, v)
     ) -> CfgEdgeArg(blk, e, off + set_index(lset, v), s, v));
 
-    let pset<blk, sl, v, ty>: Rule(
-        BlockParam(blk, sl, v, ty) -> (BlockParamSet(blk, set_of(List(sl))), HasBlockParam(blk))
+    let pset<blk, sl, v, ty>: Rule(BlockParam(blk, sl, v, ty) -> BlockParamSet(blk, set1(sl)));
+    let amap_seed<blk, pos, k, arity, fb>: Rule(
+        CfgTerm(blk, pos, k, arity, fb) -> EdgeArityMap(blk, map_empty())
     );
     let nr_p<blk, s, v>: Rule(CfgTermPred(blk, s, v) -> NeedResolve(s, v));
     let nr_e<blk, e, sl, s, v>: Rule(CfgEdgeArg(blk, e, sl, s, v) -> NeedResolve(s, v));
@@ -979,10 +929,9 @@ let phase_expand_and_resolve = {
         ScopeParent(c, p), ActiveRemap(p, orig, m), !HasLocalRemap(c, orig)
     ) -> (ActiveRemap(c, orig, m), HasActiveRemap(c, orig)));
 
-    let pcnt<blk, s>: Rule(BlockParamSet(blk, s) -> BlockParamCount(blk, set_length(s)));
-    let pcnt0<src, e, dst>: Rule((
-        CfgEdge(src, e, dst), !HasBlockParam(dst)
-    ) -> BlockParamCount(dst, 0));
+    let amap_edge<blk, i, dst, ps>: Rule((
+        CfgEdge(blk, i, dst), BlockParamSet(dst, ps)
+    ) -> EdgeArityMap(blk, map1(i, set_length(ps))));
     let res_m<s, v, m>: Rule((NeedResolve(s, v), ActiveRemap(s, v, m)) -> Resolved(s, v, m));
     let res_i<s, v>: Rule((NeedResolve(s, v), !HasActiveRemap(s, v)) -> Resolved(s, v, v));
     let rw_op<op, s, home, fb, reader, sl, v, m>: Rule((
@@ -994,19 +943,10 @@ let phase_expand_and_resolve = {
         Region(sub, mode, OptOp::Some(reader), rsl, en), YieldVal(sub, sl, v), ActiveRemap(s, v, m)
     ) -> YieldRewrite(sub, sl, m, fb));
 
-    let eo_start<blk, pos, k, arity, fb>: Rule(
-        CfgTerm(blk, pos, k, arity, fb) -> EdgeArgOffset(blk, 0, arity)
-    );
-    let eo_step<blk, i, off, dst, n, ndst>: Rule((
-        EdgeArgOffset(blk, i, off), CfgEdge(blk, i, dst),
-        BlockParamCount(dst, n), CfgEdge(blk, i + 1, ndst)
-    ) -> EdgeArgOffset(blk, i + 1, off + n));
-
     Schedule::Seq(List(
         Schedule::Once(List(exp_port, exp_state, exp_entry, exp_fb, exp_ex, exp_st_e)),
-        Schedule::Saturate(List(pset, nr_p, nr_e, nr_r, rm_base, rm_inh)),
-        Schedule::Once(List(pcnt, pcnt0, res_m, res_i, rw_op, rw_y)),
-        Schedule::Saturate(List(eo_start, eo_step))
+        Schedule::Saturate(List(pset, amap_seed, nr_p, nr_e, nr_r, rm_base, rm_inh)),
+        Schedule::Once(List(amap_edge, res_m, res_i, rw_op, rw_y))
     ))
 };
 
@@ -1042,21 +982,21 @@ let phase_emit_and_cleanup = {
     let e_edge<blk, i, dst>: Rule(
         CfgEdge(blk, i, dst) -> Successor(DestrOp(OpKey::Term(blk)), i, dst)
     );
-    let e_earg<blk, pos, k, arity, fb, i, sl, s, v, off, rv>: Rule((
+    let e_earg<blk, pos, k, arity, fb, i, sl, s, v, amap, rv>: Rule((
         CfgTerm(blk, pos, k, arity, fb), CfgEdgeArg(blk, i, sl, s, v),
-        EdgeArgOffset(blk, i, off), Resolved(s, v, rv)
+        EdgeArityMap(blk, amap), Resolved(s, v, rv)
     ) -> (
-        Operand(DestrOp(OpKey::Term(blk)), off + sl, Expr::At(rv, Node::Anchor(rv), vec_empty(), fb, int_lit(0))),
-        SuccessorArgument(DestrOp(OpKey::Term(blk)), i, sl, off + sl)
+        Operand(DestrOp(OpKey::Term(blk)), arity + map_prefix_sum(amap, i) + sl, Expr::At(rv, Node::Anchor(rv), vec_empty(), fb, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(blk)), i, sl, arity + map_prefix_sum(amap, i) + sl)
     ));
-    let e_cflags<t, body, pred, fb, s, blk, pos, p_cnt, i1>: Rule((
+    let e_cflags<t, body, pred, fb, s, blk, pos, pset, i1>: Rule((
         ActiveTheta(t, body, pred, fb), CtrlSite(t, s, blk, pos),
-        HasCache(t), CapPayloadCount(t, p_cnt), IntTypeWidth(i1, 1)
+        HasCache(t), CapPayloadSet(t, pset), IntTypeWidth(i1, 1)
     ) -> (
         Operation(DestrOp(OpKey::CacheFlagZero(t)), dialects::builtin::constant.kind, Place::InBlock(blk), pos, -1, pair_of(int_lit(-1), vec_empty())),
         Attribute(AttrOwner::Op(DestrOp(OpKey::CacheFlagZero(t))), "value", int_attribute(1, 0)),
         Value(Def::Result(DestrOp(OpKey::CacheFlagZero(t))), 0, ValueSpec::Of(DestrVal(ValueKey::CacheFlagZero(t)), i1, i1)),
-        Operation(DestrOp(OpKey::CacheFlagOne(t)), dialects::builtin::constant.kind, Place::InBlock(blk), pos + 1 + p_cnt, -1, pair_of(int_lit(-1), vec_empty())),
+        Operation(DestrOp(OpKey::CacheFlagOne(t)), dialects::builtin::constant.kind, Place::InBlock(blk), pos + 1 + set_length(pset), -1, pair_of(int_lit(-1), vec_empty())),
         Attribute(AttrOwner::Op(DestrOp(OpKey::CacheFlagOne(t))), "value", int_attribute(1, 1)),
         Value(Def::Result(DestrOp(OpKey::CacheFlagOne(t))), 0, ValueSpec::Of(DestrVal(ValueKey::CacheFlagOne(t)), i1, i1))
     ));
@@ -1067,16 +1007,16 @@ let phase_emit_and_cleanup = {
         Attribute(AttrOwner::Op(DestrOp(OpKey::CachePayloadZero(t, rv))), "value", int_attribute(w, 0)),
         Value(Def::Result(DestrOp(OpKey::CachePayloadZero(t, rv))), 0, ValueSpec::Of(DestrVal(ValueKey::CachePayloadZero(t, rv)), ty, ty))
     ));
-    let flip_fn<f, r, en, eblk, endb, endp, vc, sc>: Rule((
+    let flip_fn<f, r, en, eblk, endb, endp, vset, sset>: Rule((
         ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
         ScopeEntryBlock(Scope::RegionPart(r, "yield"), eblk),
         SegmentEndBlock(Scope::RegionPart(r, "yield"), endb, endp),
-        FuncRetCount(r, false, vc), FuncRetCount(r, true, sc)
+        FuncRetSet(r, false, vset), FuncRetSet(r, true, sset)
     ) -> (
         delete(Region(r, "graph", OptOp::Some(f), 0, en)),
         Region(r, "cfg", OptOp::Some(f), 0, OptBlock::Some(eblk)),
         Operation(DestrOp(OpKey::Term(endb)), dialects::func::r#return.kind, Place::InBlock(endb), endp, -1, pair_of(int_lit(-1), vec_empty())),
-        Attribute(AttrOwner::Op(DestrOp(OpKey::Term(endb))), "operand_segment_sizes", segments_2(vc, sc))
+        Attribute(AttrOwner::Op(DestrOp(OpKey::Term(endb))), "operand_segment_sizes", segments_2(set_length(vset), set_length(sset)))
     ));
     let e_ret<f, r, en, endb, endp, sl, s, v, rv>: Rule((
         ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),

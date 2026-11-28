@@ -23,15 +23,6 @@ use ir::{
 };
 use values::{Expr, Node};
 
-let merge_int_sets: (Set<Int>, Set<Int>) -> Set<Int>;
-extract egglog merge_int_sets => "set-union";
-let merge_op_sets: (Set<OperationId>, Set<OperationId>) -> Set<OperationId>;
-extract egglog merge_op_sets => "set-union";
-let merge_blk_sets: (Set<BlockId>, Set<BlockId>) -> Set<BlockId>;
-extract egglog merge_blk_sets => "set-union";
-let merge_var_sets: (Set<RVar>, Set<RVar>) -> Set<RVar>;
-extract egglog merge_var_sets => "set-union";
-
 // ── Typed pass-local sorts & fresh entity allocators ─────────────────────────
 
 enum RVar {
@@ -125,43 +116,39 @@ let TupleElem: Relation<(Int, Int, TypeId)>;
 let OwnerRetType: Relation<(OperationId, TypeId)>;
 let HasOwnerRetType: Relation<OperationId>;
 
-let ChainSet: Table<RegionId, Set<OperationId>, Merge::With(merge_op_sets)>;
+let ChainSet: Table<RegionId, Set<OperationId>, Merge::With(set_merge)>;
 let ChainCount: Relation<(RegionId, Int)>;
-let ExitSet: Table<(RegionId, BlockId), Set<BlockId>, Merge::With(merge_blk_sets)>;
+let ExitSet: Table<(RegionId, BlockId), Set<BlockId>, Merge::With(set_merge)>;
 let ExitIdx: Relation<(RegionId, BlockId, BlockId, Int)>;
 let LoopExitCount: Relation<(RegionId, BlockId, Int)>;
 let LoopSingleExit: Relation<(RegionId, BlockId, BlockId)>;
 
 let GmemItem: Relation<(RegionId, ScopeId, BlockId, Int, BlockId)>;
-let GmemRankSet: Table<(RegionId, ScopeId, BlockId), Set<Int>, Merge::With(merge_int_sets)>;
-let GmemRankGroup: Table<(RegionId, ScopeId, BlockId, Int), Set<BlockId>, Merge::With(merge_blk_sets)>;
-let GmemRankPrefix: Relation<(RegionId, ScopeId, BlockId, Int, Int)>;
+let GmemGroups: Table<(RegionId, ScopeId, BlockId), Map<Int, Set<BlockId>>, Merge::With(map_merge_sets)>;
 let GmemIdx: Relation<(RegionId, ScopeId, BlockId, BlockId, Int)>;
 let GmemCount: Relation<(RegionId, ScopeId, BlockId, Int)>;
 
-let MemPosSet: Table<(RegionId, BlockId, OperationId), Set<Int>, Merge::With(merge_int_sets)>;
+let MemPosSet: Table<(RegionId, BlockId, OperationId), Set<Int>, Merge::With(set_merge)>;
 let MemOpAtPos: Relation<(RegionId, BlockId, OperationId, Int, OperationId)>;
-let ForChainSet: Table<OperationId, Set<OperationId>, Merge::With(merge_op_sets)>;
+let ForChainSet: Table<OperationId, Set<OperationId>, Merge::With(set_merge)>;
 let HasForChain: Relation<OperationId>;
 let ForChainCount: Relation<(OperationId, Int)>;
-let ForOpndSet: Table<OperationId, Set<Int>, Merge::With(merge_int_sets)>;
+let ForOpndSet: Table<OperationId, Set<Int>, Merge::With(set_merge)>;
 let ForOpndCount: Relation<(OperationId, Int)>;
-let ForOrigPortSet: Table<RegionId, Set<Int>, Merge::With(merge_int_sets)>;
+let ForOrigPortSet: Table<RegionId, Set<Int>, Merge::With(set_merge)>;
 let ForOrigPortCount: Relation<(RegionId, Int)>;
 
 let VarOrderItem: Relation<(VarGroupKey, Int, RVar)>;
-let VarOrderTiers: Table<VarGroupKey, Set<Int>, Merge::With(merge_int_sets)>;
-let VarOrderGroup: Table<(VarGroupKey, Int), Set<RVar>, Merge::With(merge_var_sets)>;
-let VarOrderPrefix: Relation<(VarGroupKey, Int, Int)>;
+let VarOrderGroups: Table<VarGroupKey, Map<Int, Set<RVar>>, Merge::With(map_merge_sets)>;
 let VarOrderIdx: Relation<(VarGroupKey, RVar, Int)>;
 let VarOrderCount: Relation<(VarGroupKey, Int)>;
 
-let SeseFwdSet: Table<(RegionId, ScopeId, BlockId), Set<OperationId>, Merge::With(merge_op_sets)>;
-let GmSet: Table<(RegionId, ScopeId, BlockId), Set<OperationId>, Merge::With(merge_op_sets)>;
+let SeseFwdSet: Table<(RegionId, ScopeId, BlockId), Set<OperationId>, Merge::With(set_merge)>;
+let GmSet: Table<(RegionId, ScopeId, BlockId), Set<OperationId>, Merge::With(set_merge)>;
 let SeseDupMin: Table<(RegionId, ScopeId, BlockId, Int), Int, Merge::Min>;
-let SeseKeptIdxSet: Table<(RegionId, ScopeId, BlockId), Set<Int>, Merge::With(merge_int_sets)>;
-let SeseArmSet: Table<(RegionId, ScopeId, BlockId), Set<Int>, Merge::With(merge_int_sets)>;
-let StepArmSet: Table<(RegionId, ScopeId, BlockId, BlockId), Set<Int>, Merge::With(merge_int_sets)>;
+let SeseKeptIdxSet: Table<(RegionId, ScopeId, BlockId), Set<Int>, Merge::With(set_merge)>;
+let SeseArmSet: Table<(RegionId, ScopeId, BlockId), Set<Int>, Merge::With(set_merge)>;
+let StepArmSet: Table<(RegionId, ScopeId, BlockId, BlockId), Set<Int>, Merge::With(set_merge)>;
 let SwitchArmCount: Relation<(Sw, Int)>;
 
 // ── Target regions, classification, homes, linear chains ─────────────────────
@@ -312,17 +299,17 @@ let ForPlan: Relation<(OperationId, Reg, Int, RegionId, ValueId, ValueId, ValueI
 let MovedOpPlan: Relation<(OperationId, Reg, Int)>;
 let OpRewritePlan: Relation<(OperationId, Int, Val, RegionId)>;
 let OpAppendStatePlan: Relation<(OperationId, Val, Val, RegionId)>;
-let OpOrigOpndSet: Table<OperationId, Set<Int>, Merge::With(merge_int_sets)>;
+let OpOrigOpndSet: Table<OperationId, Set<Int>, Merge::With(set_merge)>;
 let HasOpOrigOpnd: Relation<OperationId>;
 let OpOrigOpndCount: Relation<(OperationId, Int)>;
-let OpOrigResSet: Table<OperationId, Set<Int>, Merge::With(merge_int_sets)>;
+let OpOrigResSet: Table<OperationId, Set<Int>, Merge::With(set_merge)>;
 let HasOpOrigRes: Relation<OperationId>;
 let OpOrigResCount: Relation<(OperationId, Int)>;
 let OpSegRewrite: Relation<(OperationId, AttrHandle)>;
 let EraseOp: Relation<OperationId>;
 let HasLoopPort: Relation<(RegionId, BlockId)>;
 let LoopPortCount: Relation<(RegionId, BlockId, Int)>;
-let SwInSet: Table<Sw, Set<Int>, Merge::With(merge_int_sets)>;
+let SwInSet: Table<Sw, Set<Int>, Merge::With(set_merge)>;
 let HasSwIn: Relation<Sw>;
 let SwitchInCount: Relation<(Sw, Int)>;
 
@@ -439,51 +426,36 @@ let phase_active = || -> Schedule {
 // ── Phase 2a: First-stage sets & ordering ────────────────────────────────────
 
 let phase_sets1 = || -> Schedule {
-    let chain<r, o, e, c>: Rule((TargetRegion(r, o, e), RegionChain(r, c)) -> ChainSet(r, set_of(List(c))));
-    let exit<r, o, e, l, x>: Rule((TargetRegion(r, o, e), LoopExit(r, l, x)) -> ExitSet(r, l, set_of(List(x))));
+    let chain<r, o, e, c>: Rule((TargetRegion(r, o, e), RegionChain(r, c)) -> ChainSet(r, set1(c)));
+    let exit<r, o, e, l, x>: Rule((TargetRegion(r, o, e), LoopExit(r, l, x)) -> ExitSet(r, l, set1(x)));
     let gmem_irr<r, o, e, s, m, rep>: Rule((TargetRegion(r, o, e), IrredScc(r, s, m, rep))
-        -> (GmemItem(r, s, rep, 0, m), GmemRankSet(r, s, rep, set_of(List(0))), GmemRankGroup(r, s, rep, 0, set_of(List(m)))));
+        -> (GmemItem(r, s, rep, 0, m), GmemGroups(r, s, rep, map1(0, set1(m)))));
     let gmem_ham<r, s, h, m, rank>: Rule((ActiveHammock(r, s, h), HammockMember(r, s, h, m), DagTopoRank(r, s, m, rank))
-        -> (GmemItem(r, s, h, rank, m), GmemRankSet(r, s, h, set_of(List(rank))), GmemRankGroup(r, s, h, rank, set_of(List(m)))));
+        -> (GmemItem(r, s, h, rank, m), GmemGroups(r, s, h, map1(rank, set1(m)))));
     let mem_op<r, o, e, b, oid, c, k, pos, d, loc>: Rule((
         TargetRegion(r, o, e), UnthreadedMemOp(r, b, oid, c),
         Operation(oid, k, Place::InBlock(b), pos, d, loc)
-    ) -> (MemPosSet(r, b, c, set_of(List(pos))), MemOpAtPos(r, b, c, pos, oid), BlockHasMemOp(r, b, c)));
+    ) -> (MemPosSet(r, b, c, set1(pos)), MemOpAtPos(r, b, c, pos, oid), BlockHasMemOp(r, b, c)));
     let for_chain<outer, blk, for_op, pos, body, entry, c>: Rule((
         ForOpInfo(outer, blk, for_op, pos, body, entry), UnthreadedMemOp(outer, blk, for_op, c)
-    ) -> (ForChainSet(for_op, set_of(List(c))), HasForChain(for_op)));
+    ) -> (ForChainSet(for_op, set1(c)), HasForChain(for_op)));
     let for_opnd<outer, blk, for_op, pos, body, entry, sl, expr>: Rule((
         ForOpInfo(outer, blk, for_op, pos, body, entry), Operand(for_op, sl, expr)
-    ) -> ForOpndSet(for_op, set_of(List(sl))));
+    ) -> ForOpndSet(for_op, set1(sl)));
     let for_orig_port<outer, blk, for_op, pos, body, entry, sl, spec>: Rule((
         ForOpInfo(outer, blk, for_op, pos, body, entry), Value(Def::BlockArg(entry), sl, spec)
-    ) -> ForOrigPortSet(body, set_of(List(sl))));
+    ) -> ForOrigPortSet(body, set1(sl)));
     Schedule::Once(List(chain, exit, gmem_irr, gmem_ham, mem_op, for_chain, for_opnd, for_orig_port))
-};
-
-let phase_gmem_prefix = || -> Schedule {
-    let start<r, s, o, rs>: Rule(GmemRankSet(r, s, o, rs) -> GmemRankPrefix(r, s, o, 0, 0));
-    let step<r, s, o, idx, off, rs, grp>: Rule((
-        GmemRankPrefix(r, s, o, idx, off),
-        GmemRankSet(r, s, o, rs),
-        less(idx, set_length(rs)) == true,
-        GmemRankGroup(r, s, o, set_get(rs, idx), grp)
-    ) -> GmemRankPrefix(r, s, o, idx + 1, off + set_length(grp)));
-    Schedule::Saturate(List(start, step))
 };
 
 let phase_sets1_done = || -> Schedule {
     let ch_cnt<r, s>: Rule(ChainSet(r, s) -> ChainCount(r, set_length(s)));
     let ex_idx<r, l, x, s>: Rule((LoopExit(r, l, x), ExitSet(r, l, s)) -> ExitIdx(r, l, x, set_index(s, x)));
     let ex_cnt<r, l, s>: Rule(ExitSet(r, l, s) -> LoopExitCount(r, l, set_length(s)));
-    let gmem_idx<r, s, o, rank, m, rs, off, grp>: Rule((
-        GmemItem(r, s, o, rank, m), GmemRankSet(r, s, o, rs),
-        GmemRankPrefix(r, s, o, set_index(rs, rank), off),
-        GmemRankGroup(r, s, o, rank, grp)
-    ) -> GmemIdx(r, s, o, m, off + set_index(grp, m)));
-    let gmem_cnt<r, s, o, rs, n>: Rule((
-        GmemRankSet(r, s, o, rs), GmemRankPrefix(r, s, o, set_length(rs), n)
-    ) -> GmemCount(r, s, o, n));
+    let gmem_idx<r, s, o, rank, m, grp>: Rule((
+        GmemItem(r, s, o, rank, m), GmemGroups(r, s, o, grp)
+    ) -> GmemIdx(r, s, o, m, map_sets_index(grp, rank, m)));
+    let gmem_cnt<r, s, o, grp>: Rule(GmemGroups(r, s, o, grp) -> GmemCount(r, s, o, map_sets_total(grp)));
     let for_ch_some<f, s>: Rule(ForChainSet(f, s) -> ForChainCount(f, set_length(s)));
     let for_ch_zero<outer, blk, f, pos, body, entry>: Rule((
         ForOpInfo(outer, blk, f, pos, body, entry), !HasForChain(f)
@@ -778,28 +750,16 @@ let phase_vars = || -> Schedule {
 
 let phase_var_order_sets = || -> Schedule {
     let group<gk, tier, v>: Rule(
-        VarOrderItem(gk, tier, v) -> (VarOrderTiers(gk, set_of(List(tier))), VarOrderGroup(gk, tier, set_of(List(v))))
+        VarOrderItem(gk, tier, v) -> VarOrderGroups(gk, map1(tier, set1(v)))
     );
     Schedule::Once(List(group))
 };
 
-let phase_var_order_prefix = || -> Schedule {
-    let start<gk, ts>: Rule(VarOrderTiers(gk, ts) -> VarOrderPrefix(gk, 0, 0));
-    let step<gk, idx, off, ts, grp>: Rule((
-        VarOrderPrefix(gk, idx, off), VarOrderTiers(gk, ts),
-        less(idx, set_length(ts)) == true,
-        VarOrderGroup(gk, set_get(ts, idx), grp)
-    ) -> VarOrderPrefix(gk, idx + 1, off + set_length(grp)));
-    Schedule::Saturate(List(start, step))
-};
-
 let phase_var_order_done = || -> Schedule {
-    let index<gk, tier, v, ts, off, grp>: Rule((
-        VarOrderItem(gk, tier, v), VarOrderTiers(gk, ts),
-        VarOrderPrefix(gk, set_index(ts, tier), off),
-        VarOrderGroup(gk, tier, grp)
-    ) -> VarOrderIdx(gk, v, off + set_index(grp, v)));
-    let count<gk, ts, n>: Rule((VarOrderTiers(gk, ts), VarOrderPrefix(gk, set_length(ts), n)) -> VarOrderCount(gk, n));
+    let index<gk, tier, v, grp>: Rule((
+        VarOrderItem(gk, tier, v), VarOrderGroups(gk, grp)
+    ) -> VarOrderIdx(gk, v, map_sets_index(grp, tier, v)));
+    let count<gk, grp>: Rule(VarOrderGroups(gk, grp) -> VarOrderCount(gk, map_sets_total(grp)));
     Schedule::Once(List(index, count))
 };
 
@@ -2208,7 +2168,6 @@ pub let transform = || -> Schedule {
         phase_targets(),
         phase_active(),
         phase_sets1(),
-        phase_gmem_prefix(),
         phase_sets1_done(),
         phase_arms(),
         phase_homes_inner(),
@@ -2218,7 +2177,6 @@ pub let transform = || -> Schedule {
         phase_chains(),
         phase_vars(),
         phase_var_order_sets(),
-        phase_var_order_prefix(),
         phase_var_order_done(),
         phase_static_writes(),
         phase_flow(),
@@ -2245,7 +2203,6 @@ extract rust phase_types => "@ct";
 extract rust phase_targets => "@ct";
 extract rust phase_active => "@ct";
 extract rust phase_sets1 => "@ct";
-extract rust phase_gmem_prefix => "@ct";
 extract rust phase_sets1_done => "@ct";
 extract rust phase_arms => "@ct";
 extract rust phase_homes_inner => "@ct";
@@ -2255,7 +2212,6 @@ extract rust phase_reg_tree => "@ct";
 extract rust phase_chains => "@ct";
 extract rust phase_vars => "@ct";
 extract rust phase_var_order_sets => "@ct";
-extract rust phase_var_order_prefix => "@ct";
 extract rust phase_var_order_done => "@ct";
 extract rust phase_static_writes => "@ct";
 extract rust phase_flow => "@ct";

@@ -9,9 +9,6 @@ use ir::{
 use ir::scope::{ReaderAt, readers};
 use values::Expr;
 
-let merge_block_sets: (Set<BlockId>, Set<BlockId>) -> Set<BlockId>;
-extract egglog merge_block_sets => "set-union";
-
 pub enum ScopeId {
     Root(RegionId),
     Loop(BlockId),
@@ -70,7 +67,7 @@ pub let ScopeOwner: Relation<(RegionId, BlockId, BlockId)>;
 pub let ScopeRawEdge: Relation<(RegionId, ScopeId, BlockId, BlockId)>;
 pub let ScopePath: Relation<(RegionId, ScopeId, BlockId, BlockId)>;
 pub let ScopeInCycle: Relation<(RegionId, ScopeId, BlockId)>;
-let IrredSccSet: Table<(RegionId, ScopeId, BlockId), Set<BlockId>, Merge::With(merge_block_sets)>;
+let IrredSccSet: Table<(RegionId, ScopeId, BlockId), Set<BlockId>, Merge::With(set_merge)>;
 pub let IrredScc: Relation<(RegionId, ScopeId, BlockId, BlockId)>;
 pub let IrredLoop: Relation<(RegionId, ScopeId, BlockId)>;
 
