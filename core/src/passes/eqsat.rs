@@ -1,40 +1,19 @@
-mod publish;
-mod session;
+use tir_egglog::{ExtractRoot, extract::DEFAULT_COST_MODEL};
 
-#[allow(dead_code)] // The generator emits readers for every CDSL export.
+use crate::{Context, OpId, Pass, PassError};
+
+#[allow(dead_code)]
 pub(crate) mod generated {
     include!(concat!(env!("OUT_DIR"), "/eqsat.rs"));
 }
 
-use tir_egglog::RuleCollection;
-
-use crate::{Context, OpId, Pass, PassError, ValueId};
-
-/// Saturate equalities in a private snapshot of the current IR.
-///
-/// The pass driver itself lives in CDSL (`core/defs/eqsat/mod.cdsl`); Rust is
-/// a thin wrapper constructing a `Session` and invoking the generated driver.
-pub struct EqSatPass {
-}
+/// Saturate the checked CDSL equations and extract the selected definitions.
+#[derive(Default)]
+pub struct EqSatPass;
 
 impl EqSatPass {
-    /// Run the built-in EqSat rules.
     pub fn new() -> Self {
-        Self::with_extra_rules([])
-    }
-
-    /// Run a custom rule collection. An empty collection performs no rewrites.
-    pub fn with_ruleset(rules: RuleCollection) -> Self {
-    }
-
-    /// Run the built-in rules together with custom rule collections.
-    pub fn with_extra_rules(rules: impl IntoIterator<Item = RuleCollection>) -> Self {
-    }
-}
-
-impl Default for EqSatPass {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
@@ -45,7 +24,36 @@ impl Pass for EqSatPass {
         "eqsat"
     }
 
-    fn run(&mut self, root_id: OpId, context: &Context) -> Result<(), PassError> {
-        // run single program only
+    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
+        let values: Vec<_> = context
+            .subtree_ops(&[root])
+            .into_iter()
+            .flat_map(|op| context.op_results(op))
+            .collect();
+        if values.is_empty() {
+            return Ok(());
+        }
+
+        let mut engine = context.egraph();
+        let db = engine.database_mut();
+        let invalid = |error: tir_egglog::Error| PassError::InvalidRuleSet(error.to_string());
+        let definition = generated::table_definition(db).map_err(invalid)?;
+        let evidence = generated::table_evidence(db).map_err(invalid)?;
+        let roots: Vec<_> = values
+            .into_iter()
+            .map(|value| ExtractRoot::Key(definition, vec![db.base(i64::from(value.number()))]))
+            .collect();
+        generated::run(
+            db,
+            &roots,
+            &[evidence],
+            &[
+                generated::project(),
+                generated::type_evidence(),
+                generated::builtin_rewrites(),
+            ],
+            DEFAULT_COST_MODEL,
+        )
+        .map_err(invalid)
     }
 }

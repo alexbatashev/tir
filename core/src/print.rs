@@ -29,6 +29,19 @@ pub fn print_ir(
         fmt.write("\n")?;
     }
 
+    let definitions = {
+        let mut engine = context.egraph();
+        let program = crate::passes::eqsat::generated::Program::load(engine.database_mut())
+            .map_err(|_| std::fmt::Error)?;
+        program
+            .definition()
+            .map(|row| {
+                row.map(|(value, term)| (value.raw(), term))
+                    .map_err(|_| std::fmt::Error)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    fmt.set_definitions(definitions, context.next_entity_number());
     fmt.set_attribute_aliases(aliases);
     op.print(fmt)
 }

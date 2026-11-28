@@ -7,7 +7,7 @@ fn main() {
     tir_cdsl::compile([
         ("tir-unit-tests::*", OpDef("core_fixtures.rs")),
         ("tir-unit-tests::dialects::test::*", OpDef("eqsat_ops.rs")),
-        ("tir-unit-tests::eqsat::*", Program("eqsat_rules.rs")),
+        ("tir-unit-tests::eqsat::*", Program("eqsat_test_program.rs")),
     ])
     .unwrap();
     println!("cargo:rerun-if-changed={input}");

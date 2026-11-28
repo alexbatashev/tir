@@ -1,0 +1,417 @@
+use std::core::*;
+use std::ir::{OperationKind, TypeId, ValueId, integer_width};
+use ir::TypeTerm;
+
+pub enum Expr {
+    Input(ValueId),
+    Integer(TypeId, BigInt),
+    Apply(OperationKind, TypeId, Vec<Expr>),
+}
+
+pub let Evidence: Relation<{
+    value: Expr, ty: TypeId, defined: Bool, wrapping: Bool,
+    layout_scoped: Bool, without_semantics: Bool,
+}>;
+pub let Definition: Table<ValueId, Expr, Merge::Unique>;
+
+let apply_atom = |kind: Atom, ty: Atom, args: Atom| -> Atom {
+    let packet<value>: Rule((Expr::Apply(kind, ty, args) == value) -> union(value, value));
+    match packet {
+        Rule::Forall(f) => match f(Atom::VarId(0)) {
+            Rule::Clause(_, rows, _) => match rows { List::Cons(row, _) => match row { Fact::Eq(call, _) => call, _ => Atom::UnitLit, }, _ => Atom::UnitLit, },
+            _ => Atom::UnitLit,
+        },
+        _ => Atom::UnitLit,
+    }
+};
+
+let int_atom = |ty: Atom, bits: Atom| -> Atom {
+    let packet<value>: Rule((Expr::Integer(ty, bits) == value) -> union(value, value));
+    match packet {
+        Rule::Forall(f) => match f(Atom::VarId(0)) {
+            Rule::Clause(_, rows, _) => match rows { List::Cons(row, _) => match row { Fact::Eq(call, _) => call, _ => Atom::UnitLit, }, _ => Atom::UnitLit, },
+            _ => Atom::UnitLit,
+        },
+        _ => Atom::UnitLit,
+    }
+};
+
+use std::bigint::{bigint, shl, sub};
+
+let facts_for = rec |rule: Rule, values: List<Atom>| -> List<Fact> {
+    match values {
+        List::Nil => match rule {
+            Rule::Clause(_, facts, _) => facts,
+            _ => List(),
+        },
+        List::Cons(a, rest) => match rule {
+            Rule::Forall(f) => facts_for(f(a), rest),
+            _ => List(),
+        },
+    }
+};
+
+let type_of = |value: Atom, ty: Atom| -> List<Fact> {
+    let template<v, t>: Rule(Evidence(v, t, false, false, false, false) -> union(v, v));
+    facts_for(template, List(value, ty))
+};
+
+let mask = |ty: Atom, ones: Atom, next: Int| -> (List<Fact>, Int) {
+    let template<t, c, args, width, n>: Rule((
+        TypeTerm(t, c, args), integer_width(args) == width, sub(shl(bigint(1), width), bigint(1)) == n
+    ) -> TypeTerm(t, c, args));
+    (facts_for(template, List(ty, Atom::VarId(next), Atom::VarId(next + 1), Atom::VarId(next + 2), ones)), next + 3)
+};
+
+pub enum Matched {
+    Match(Atom, List<Fact>, Int),
+}
+
+let match_term = rec |term: Term, start: Int, wrapping: Bool| -> Matched {
+    let value = Atom::VarId(start);
+    let ty = Atom::VarId(start + 1);
+    let args = Atom::VarId(start + 2);
+    match term {
+        Term::TVar(v) => Matched::Match(v, List(), start),
+        Term::TConst(_, n) => Matched::Match(value, List(Fact::Eq(int_atom(ty, bigint(n)), value)), start + 2),
+        Term::TAllOnes => {
+            let found = mask(ty, args, start + 3);
+            Matched::Match(value, List::Cons(Fact::Eq(int_atom(ty, args), value), found._0), found._1)
+        },
+        Term::TOp(op, children) => {
+            let indexed = map_indexed(0, |i: Int, x: Term| (i, x), children);
+            let start_rows = List(
+                Fact::Eq(apply_atom(op_decl_atom(op), ty, args), value),
+                Fact::Eq(vec_length(args), int_lit(length(children))),
+            );
+            let scoped = if wrapping {
+                let template<v, t>: Rule(Evidence(v, t, false, true, false, false) -> union(v, v));
+                match template {
+                    Rule::Forall(f) => match f(value) {
+                        Rule::Forall(g) => match g(ty) {
+                            Rule::Clause(_, rows, _) => append(start_rows, rows),
+                            _ => start_rows,
+                        },
+                        _ => start_rows,
+                    },
+                    _ => start_rows,
+                }
+            } else { start_rows };
+            fold(Matched::Match(value, scoped, start + 3), |acc: Matched, indexed: (Int, Term)| {
+                match acc {
+                    Matched::Match(root, rows, next) => match match_term(indexed._1, next, wrapping) {
+                        Matched::Match(child, more, end) =>
+                            Matched::Match(root, append(rows, List::Cons(Fact::Eq(vec_get(args, int_lit(indexed._0)), child), more)), end),
+                    },
+                }
+            }, indexed)
+        },
+    }
+};
+
+let wraps = rec |g: Guard| -> Bool {
+    match g {
+        Guard::And(a, b) => wraps(a) || wraps(b),
+        Guard::Wrapping => true,
+        _ => false,
+    }
+};
+
+let guards = rec |g: Guard, lhs: Atom, next: Int| -> (List<Fact>, Int) {
+    match g {
+        Guard::And(a, b) => {
+            let first = guards(a, lhs, next);
+            let second = guards(b, lhs, first._1);
+            (append(first._0, second._0), second._1)
+        },
+        Guard::Defined(x) => {
+            let template<v, t>: Rule(Evidence(v, t, true, false, false, false) -> union(v, v));
+            (facts_for(template, List(x, Atom::VarId(next))), next + 1)
+        },
+        Guard::LayoutScoped => {
+            let template<v, t>: Rule(Evidence(v, t, false, false, true, false) -> union(v, v));
+            (facts_for(template, List(lhs, Atom::VarId(next))), next + 1)
+        },
+        Guard::NoSemantics => {
+            let template<v, t>: Rule(Evidence(v, t, false, false, false, true) -> union(v, v));
+            (facts_for(template, List(lhs, Atom::VarId(next))), next + 1)
+        },
+        Guard::NotI1(x) => {
+            let t = Atom::VarId(next);
+            let ones = Atom::VarId(next + 1);
+            let found = mask(t, ones, next + 2);
+            (append(type_of(x, t), append(found._0, List(Fact::Neq(ones, bigint(1))))), found._1)
+        },
+        Guard::True => (List(), next),
+        Guard::Wrapping => (List(), next),
+        Guard::SameType => (List(), next),
+        _ => (List(Fact::Neq(int_lit(0), int_lit(0))), next),
+    }
+};
+
+let uses_mask = rec |term: Term| -> Bool {
+    match term {
+        Term::TAllOnes => true,
+        Term::TOp(_, children) => fold(false, |found: Bool, child: Term| found || uses_mask(child), children),
+        _ => false,
+    }
+};
+
+let rhs = rec |term: Term, ty: Atom, ones: Atom| -> (Atom, List<Fact>) {
+    match term {
+        Term::TVar(v) => (v, type_of(v, ty)),
+        Term::TConst(_, n) => (int_atom(ty, bigint(n)), List()),
+        Term::TAllOnes => (int_atom(ty, ones), List()),
+        Term::TOp(op, children) => {
+            let lowered = map(|child: Term| rhs(child, ty, ones), children);
+            let args = map(|entry: (Atom, List<Fact>)| entry._0, lowered);
+            let requirements = flat_map(|entry: (Atom, List<Fact>)| entry._1, lowered);
+            (apply_atom(op_decl_atom(op), ty, vec_of(args)), requirements)
+        },
+    }
+};
+
+let admits_guard = rec |guard: Guard| -> Bool {
+    match guard {
+        Guard::And(a, b) => admits_guard(a) && admits_guard(b),
+        Guard::Fact(_) => false,
+        Guard::Not(_) => false,
+        _ => true,
+    }
+};
+
+let admits_rhs = rec |term: Term| -> Bool {
+    match term {
+        Term::TOp(op, children) => match op {
+            OpDef::Define(_, _, _, _, _, _, _, _, interfaces, _, _, _, _, _, _, _) => {
+                let checks = fold((false, false), |have: (Bool, Bool), iface: Interface| {
+                    match iface {
+                        Interface::SameOperandAndResultType => (true, have._1),
+                        Interface::Speculatable => (have._0, true),
+                        _ => have,
+                    }
+                }, interfaces);
+                checks._0 && checks._1 && fold(true, |ok: Bool, child: Term| ok && admits_rhs(child), children)
+            },
+        },
+        _ => true,
+    }
+};
+
+let lower_one = rec |name: String, index: Int, next: Int, rw: Rewrite| -> List<Rule> {
+    match rw {
+        Rewrite::Forall(f) => lower_one(name, index, next + 1, f(Term::TVar(Atom::VarId(next)))),
+        Rewrite::Equiv(left, guard, right) => if admits_guard(guard) && admits_rhs(right) { match match_term(left, next, wraps(guard)) {
+            Matched::Match(lhs, matches, end) => {
+                let ty = Atom::VarId(end);
+                let ones = Atom::VarId(end + 1);
+                let required = guards(guard, lhs, end + 2);
+                let output = rhs(right, ty, ones);
+                let width = if uses_mask(right) { mask(ty, ones, required._1)._0 } else { List() };
+                let checks = append(type_of(lhs, ty), append(width, append(required._0, output._1)));
+                List(Rule::ClauseIdx(name, index, append(matches, checks), List(Action::Union(lhs, output._0))))
+            },
+        } } else { List() },
+        _ => List(),
+    }
+};
+
+let invalid_catalog: List<Rule>;
+
+pub let lower = |rules: List<Rewrite>| -> List<Rule> {
+    let equation: Rule(() -> ());
+    match equation {
+        Rule::Clause(name, _, _) => {
+            let lowered = flat_map(|x: List<Rule>| x, map_indexed(0, |index: Int, rule: Rewrite| lower_one(name, index, 0, rule), rules));
+            if length(lowered) == length(rules) { lowered } else { invalid_catalog }
+        },
+        _ => invalid_catalog,
+    }
+};
+
+pub let type_evidence: List<Rule> = {
+    let literal<t, n, v>: Rule((Expr::Integer(t, n) == v) -> Evidence(v, t, false, false, false, false));
+    let application<k, t, children, v>: Rule((
+        Expr::Apply(k, t, children) == v
+    ) -> Evidence(v, t, false, false, false, false));
+    List(literal, application)
+};
+
+use ir::{Attribute, Operand, Operation, Value};
+use ir::scope::{operation_role, result_role};
+use std::ir::AttrHandle;
+use std::ir::{Bits, op_attrs, op_operands};
+
+pub let integer_attribute: (AttrHandle, Int) -> BigInt;
+
+let source_ops = rec |term: Term| -> List<(OpDef, Option<Int>)> {
+    match term {
+        Term::TConst(op, _) => List((op, Option::None)),
+        Term::TOp(op, children) => List::Cons(
+            (op, Option::Some(length(children))),
+            flat_map(source_ops, children)
+        ),
+        _ => List(),
+    }
+};
+
+let source_rewrite = rec |rewrite: Rewrite| -> List<(OpDef, Option<Int>)> {
+    match rewrite {
+        Rewrite::Forall(f) => source_rewrite(f(Term::TVar(Atom::UnitLit))),
+        Rewrite::Equiv(left, _, right) => append(source_ops(left), source_ops(right)),
+        _ => List(),
+    }
+};
+
+let same_kind = |left: (OpDef, Option<Int>), right: (OpDef, Option<Int>)| -> Bool {
+    match left._0 {
+        OpDef::Define(d, n, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => match right._0 {
+            OpDef::Define(e, m, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => d == e && n == m,
+        },
+    }
+};
+
+let bind_rule = rec |rule: Rule, values: List<Atom>| -> Rule {
+    match values {
+        List::Nil => rule,
+        List::Cons(value, rest) => match rule {
+            Rule::Forall(f) => bind_rule(f(value), rest),
+            _ => rule,
+        },
+    }
+};
+
+let actions_for = |template: Rule, args: List<Atom>| -> List<Action> {
+    match bind_rule(template, args) {
+        Rule::Clause(_, _, actions) => actions,
+        _ => List(),
+    }
+};
+
+let store = |id: Atom, ty: Atom, value: Atom| -> List<Action> {
+    let rows<v, t, e>: Rule(() -> (Definition(v, e), Evidence(e, t, false, false, false, false)));
+    actions_for(rows, List(id, ty, value))
+};
+
+let opaque = |id: Atom, ty: Atom| -> List<Action> {
+    let rows<v, t>: Rule(() -> (Definition(v, Expr::Input(v)), Evidence(Expr::Input(v), t, false, false, false, false)));
+    actions_for(rows, List(id, ty))
+};
+
+let proofs = |value: Atom, ty: Atom, defined: Bool, wrapping: Bool| -> List<Action> {
+    let rows<v, t, d, w>: Rule(() -> (
+        Evidence(v, t, d, false, false, false),
+        Evidence(v, t, false, w, false, false),
+        Evidence(v, t, false, false, false, true)
+    ));
+    actions_for(rows, List(value, ty, bool_lit(defined), bool_lit(wrapping)))
+};
+
+let missing = |op: Atom, field: Atom| -> List<Fact> {
+    let check<o, k>: Rule(!Attribute(operation_role, o, k) -> ());
+    facts_for(check, List(op, field))
+};
+
+let atom_name = |port: Port| -> Atom {
+    match port { Port::Port(name, _) => Atom::StrLit(name), }
+};
+
+let attrs_present = |op: Atom, field: Atom| -> List<Fact> {
+    let check<o, k, handle>: Rule(Attribute(operation_role, o, k, handle) -> ());
+    facts_for(check, List(op, field, Atom::VarId(21)))
+};
+
+let slots = rec |arity: Int, slot: Int| -> List<Int> {
+    if slot < arity { List::Cons(slot, slots(arity, slot + 1)) } else { List() }
+};
+
+let project_one = |source: (OpDef, Option<Int>)| -> List<Rule> {
+    let v = Atom::VarId(0);
+    let t = Atom::VarId(1);
+    let op = Atom::VarId(2);
+    let kind = op_decl_atom(source._0);
+    let at_result<v, t, op, k, tag, declared, place, home, index, display, location>: Rule((
+        Value(v, t, tag, op, 0, declared), Operation(op, k, place, home, index, display, location), !Definition(v)
+    ) -> ());
+    let common = facts_for(at_result, List(v, t, op, kind,
+        result_role, Atom::VarId(4), Atom::VarId(5), Atom::VarId(6),
+        Atom::VarId(7), Atom::VarId(8), Atom::VarId(9)));
+    let field_names = map(atom_name, op_attrs(source._0));
+    match source._1 {
+        Option::None => match field_names {
+            List::Cons(field, _) => {
+                let handle = Atom::VarId(10);
+                let bits = Atom::VarId(11);
+                let width = Atom::VarId(12);
+                let value = int_atom(t, bits);
+                let payload<t, op, name, handle, bits, width, c, args>: Rule((
+                    Attribute(operation_role, op, name, handle), TypeTerm(t, c, args),
+                    integer_width(args) == width, integer_attribute(handle, width) == bits
+                ) -> ());
+                let extra = facts_for(payload, List(t, op, field, handle, bits, width, Atom::VarId(13), Atom::VarId(14)));
+                let actions = append(store(v, t, value), proofs(value, t, true, false));
+                let signature: Rule(() -> ());
+                match signature {
+                    Rule::Clause(name, _, _) => List(Rule::Clause(name, append(common, extra), actions)),
+                    _ => List(),
+                }
+            },
+            _ => List(),
+        },
+        Option::Some(arity) => {
+            let slot_facts = |i: Int| -> List<Fact> {
+                let input<op, i, value, expr>: Rule((Operand(op, i, value), Definition(value, expr)) -> ());
+                facts_for(input, List(op, int_lit(i), Atom::VarId(32 + i + i), Atom::VarId(33 + i + i)))
+            };
+            let end<op, n>: Rule(!Operand(op, n) -> ());
+            let present = flat_map(slot_facts, slots(arity, 0));
+            let absent = flat_map(|field: Atom| missing(op, field), field_names);
+            let extra = append(present, append(absent, facts_for(end, List(op, int_lit(arity)))));
+            let args = vec_of(map(|i: Int| Atom::VarId(33 + i + i), slots(arity, 0)));
+            let value = apply_atom(kind, t, args);
+            let signature: Rule(() -> ());
+            match signature {
+                Rule::Clause(name, _, _) => List::Cons(
+                    Rule::Clause(name, append(common, extra), append(store(v, t, value), proofs(value, t, false, true))),
+                    map(|field: Atom| Rule::Clause(name, append(common, attrs_present(op, field)), opaque(v, t)), field_names)
+                ),
+                _ => List(),
+            }
+        },
+    }
+};
+
+pub let project = |catalog: List<Rewrite>| -> List<Rule> {
+    let none: List<(OpDef, Option<Int>)> = List();
+    let pointer = (dialects::ptr::ptradd::<Bits<64>, 64, Bits<64>>, Option::Some(2));
+    let computations = map(|op: OpDef| (op, Option::Some(length(op_operands(op)))), dialects::fp::all_ops);
+    let operations = fold(none, |found: List<(OpDef, Option<Int>)>, candidate: (OpDef, Option<Int>)| {
+        let known = fold(false, |has: Bool, other: (OpDef, Option<Int>)| has || same_kind(candidate, other), found);
+        if known || same_kind(candidate, pointer) { found } else { List::Cons(candidate, found) }
+    }, append(flat_map(source_rewrite, catalog), computations));
+    let v = Atom::VarId(0);
+    let t = Atom::VarId(1);
+    let k = Atom::VarId(2);
+    let leaf<v, t, tag, owner, slot, decl>: Rule((Value(v, t, tag, owner, slot, decl), tag != result_role, !Definition(v)) -> ());
+    let external<v, t, k, tag, owner, slot, decl, place, home, pos, disp, loc>: Rule((
+        Value(v, t, tag, owner, slot, decl), Operation(owner, k, place, home, pos, disp, loc), !Definition(v)
+    ) -> ());
+    let frozen<op, place, home, pos, display, loc, v, t, decl, term>: Rule((
+        Operation(op, dialects::builtin::freeze.kind, place, home, pos, display, loc),
+        Value(v, t, result_role, op, 0, decl), Definition(v, term)
+    ) -> Evidence(term, t, true, false, false, false));
+    let signature: Rule(() -> ());
+    match signature {
+        Rule::Clause(name, _, _) => {
+            let other = map(|source: (OpDef, Option<Int>)| Fact::Neq(k, op_decl_atom(source._0)), operations);
+            let model = facts_for(external, List(v, t, k, result_role, Atom::VarId(4), Atom::VarId(5),
+                Atom::VarId(6), Atom::VarId(7), Atom::VarId(8), Atom::VarId(9), Atom::VarId(10), Atom::VarId(11)));
+            let args = facts_for(leaf, List(v, t, Atom::VarId(3), Atom::VarId(4), Atom::VarId(5), Atom::VarId(6)));
+            append(
+                List(frozen, Rule::Clause(name, args, opaque(v, t)), Rule::Clause(name, append(model, other), opaque(v, t))),
+                flat_map(project_one, operations)
+            )
+        },
+        _ => List(),
+    }
+};

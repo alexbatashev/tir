@@ -118,7 +118,10 @@ impl CondBranchOp {
 
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
-        fmt.write(format!("cfg.cond_br %{}, ", self.condition().number()))?;
+        fmt.write(format!(
+            "cfg.cond_br %{}, ",
+            fmt.value_number(self.condition())
+        ))?;
         print_successor(fmt, &context, self.true_dest(), &self.true_args())?;
         fmt.write(", ")?;
         print_successor(fmt, &context, self.false_dest(), &self.false_args())?;
@@ -230,7 +233,7 @@ impl SwitchOp {
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
         let selector = self.selector();
-        fmt.write(format!("cfg.switch %{} : ", selector.number()))?;
+        fmt.write(format!("cfg.switch %{} : ", fmt.value_number(selector)))?;
         context.print_type(context.get_value(selector).ty(), fmt)?;
         fmt.write(", [\n")?;
         fmt.push();

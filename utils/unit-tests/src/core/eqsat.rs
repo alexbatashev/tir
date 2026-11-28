@@ -1,7 +1,7 @@
 use tir::{
     builtin::{ops, ModuleOp},
     func::FuncOp,
-    passes::{eqsat::add_zero_rewrites, EqSatPass},
+    passes::EqSatPass,
     Context, OpId, Operation, OperationRef, Pass, PassError, PassManager, Symbol,
 };
 
@@ -14,7 +14,7 @@ mod test_ops {
 
 #[allow(dead_code)]
 mod rules {
-    include!(concat!(env!("OUT_DIR"), "/eqsat_rules.rs"));
+    include!(concat!(env!("OUT_DIR"), "/eqsat_test_program.rs"));
 }
 
 use test_ops::{DeferredAddOp, DeferredXOrOp, KeepLeftOp};
@@ -82,50 +82,89 @@ fn fixture() -> (Context, ModuleOp) {
     (context, module)
 }
 
-fn count<T: Operation>(context: &Context, module: &ModuleOp, function: &str) -> usize {
-    let func = module_ops(context, module.id())
+fn function(context: &Context, module: &ModuleOp, name: &str) -> FuncOp {
+    module_ops(context, module.id())
         .into_iter()
         .filter_map(|id| context.get_op(id).as_op::<FuncOp>())
-        .find(|op| op.symbol_name() == function)
-        .unwrap();
-    func.body_region()
+        .find(|op| op.symbol_name() == name)
+        .unwrap()
+}
+
+fn definition(context: &Context, op: &FuncOp) -> String {
+    let returned = op
+        .body_region()
         .op_ids()
         .into_iter()
-        .filter(|&id| context.get_op(id).is::<T>())
-        .count()
+        .find_map(|id| context.get_op(id).as_op::<tir::func::ReturnOp>())
+        .and_then(|ret| ret.returned_value())
+        .unwrap();
+    let engine = context.egraph();
+    let db = engine.database();
+    let table = db.table(stringify!(Definition)).unwrap();
+    let chosen = db
+        .lookup(table, &[db.base(i64::from(returned.number()))])
+        .unwrap();
+    let (dag, term) = tir_egglog::Extractor::new(db).best(chosen).unwrap();
+    dag.to_string(term)
 }
 
 #[test]
-fn lowering_separates_additive_and_exclusive_rewrite_collections() {
+fn lowering_exposes_only_the_checked_catalog_to_eqsat() {
     let (context, module) = fixture();
+    let early = function(&context, &module, stringify!(early));
+    let late = function(&context, &module, stringify!(late));
+    let opaque = early
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<KeepLeftOp>())
+        .unwrap()
+        .result();
+
     let mut baseline = PassManager::new();
-    baseline
-        .nest::<FuncOp>()
-        .add_pass(EqSatPass::new())
-        .add_pass(LowerTestArithmetic);
+    baseline.nest::<FuncOp>().add_pass(EqSatPass::new());
     baseline.run(&context, module.id()).unwrap();
-    assert_eq!(count::<KeepLeftOp>(&context, &module, "early"), 1);
-    assert_eq!(count::<ops::AddIOp>(&context, &module, "late"), 2);
-    assert_eq!(count::<ops::XOrIOp>(&context, &module, "late"), 1);
+    let term = stringify!(ir::lowering::Expr::Input);
+    assert_eq!(
+        definition(&context, &early),
+        [
+            String::from('('),
+            term.to_owned(),
+            String::from(' '),
+            opaque.number().to_string(),
+            String::from(')')
+        ]
+        .concat()
+    );
+    assert!(definition(&context, &late).contains(stringify!(Expr::Apply)));
 
     let (context, module) = fixture();
-    let mut pipeline = PassManager::new();
-    pipeline
+    let late = function(&context, &module, stringify!(late));
+    let defined = late
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<ops::FreezeOp>())
+        .unwrap()
+        .result();
+    let mut lowered = PassManager::new();
+    lowered
         .nest::<FuncOp>()
-        .add_pass(EqSatPass::with_extra_rules([rules::keep_left_rewrites()]))
         .add_pass(LowerTestArithmetic)
-        .add_pass(EqSatPass::with_ruleset(add_zero_rewrites()));
-    pipeline.run(&context, module.id()).unwrap();
+        .add_pass(EqSatPass::new());
+    lowered.run(&context, module.id()).unwrap();
+    assert_eq!(
+        definition(&context, &late),
+        [
+            String::from('('),
+            term.to_owned(),
+            String::from(' '),
+            defined.number().to_string(),
+            String::from(')')
+        ]
+        .concat()
+    );
     tir::check_types(&context).unwrap();
-    assert_eq!(count::<KeepLeftOp>(&context, &module, "early"), 0);
-    assert_eq!(count::<ops::XOrIOp>(&context, &module, "early"), 0);
-    assert_eq!(count::<ops::AddIOp>(&context, &module, "late"), 1);
-    assert_eq!(count::<ops::XOrIOp>(&context, &module, "late"), 1);
-
-    let mut defaults = PassManager::new();
-    defaults.nest::<FuncOp>().add_pass(EqSatPass::new());
-    defaults.run(&context, module.id()).unwrap();
-    assert_eq!(count::<ops::XOrIOp>(&context, &module, "late"), 0);
 }
 
 fn assert_scoped_scalars(db: &mut tir_egglog::Database) {

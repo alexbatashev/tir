@@ -3,6 +3,10 @@ use tir_cdsl::OutputKind::{OpDef, Program};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tir_cdsl::compile([
         ("core::ir::*", Program("ir_program.rs")),
+        (
+            concat!(stringify!(core::ir::signatures::), stringify!(*)),
+            Program(concat!(stringify!(signature_sites), stringify!(.rs))),
+        ),
         #[cfg(feature = "interp")]
         ("core::interp::*", Program("interp.rs")),
         ("core::std::ir::interfaces::*", OpDef("interfaces.rs")),

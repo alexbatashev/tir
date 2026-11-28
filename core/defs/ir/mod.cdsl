@@ -1,0 +1,43 @@
+use std::core::*;
+use std::ir::{AttrHandle, BlockId, OperationId, OperationKind, RegionId, TypeId, ValueId};
+
+pub mod scope;
+pub mod lowering;
+pub mod signatures;
+pub use std::ir::{integer_width, type_argument, fp_format};
+
+pub let TypeTerm: Relation<{ id: TypeId, constructor: Int, arguments: Int }>;
+pub let TypeCtor: Relation<{ id: Int, dialect: String, name: String, declaration: Int, default_argument: Int }>;
+pub let Symbol: Relation<{ id: Int, spelling: String, entity: Int, kind: Int }>;
+pub let Operand: Table<(OperationId, Int), ValueId, Merge::Unique>;
+
+pub let Operation: Relation<{
+    id: OperationId, kind: OperationKind, placement: String, container: Int,
+    position: Int, display: Int, location: Int,
+}>;
+pub let Region: Relation<{
+    id: RegionId, mode: String, owner: OperationId, slot: Int, entry: Int,
+}>;
+pub let Block: Relation<{ id: BlockId, region: RegionId, position: Int }>;
+
+pub let Attribute: Table<(String, Int, String), AttrHandle, Merge::Unique>;
+pub let Arm: Table<(OperationId, Bool, String), RegionId, Merge::Unique>;
+pub let Binding: Table<(RegionId, String, Int), Int, Merge::Unique>;
+pub let Control: Relation<{
+    id: OperationId, conditional: Bool, selector: Int, loop_body: Bool,
+    region: RegionId, predicate: Int, polarity: String,
+}>;
+pub let Successor: Table<(OperationId, Int), BlockId, Merge::Unique>;
+pub let SuccessorArgument: Table<(OperationId, Int, Int), Int, Merge::Unique>;
+pub let Value: Relation<{
+    id: ValueId, ty: TypeId, definition: String, owner: Int,
+    slot: Int, declared: Int,
+}>;
+pub let Yield: Table<(RegionId, Int), ValueId, Merge::Unique>;
+
+pub let structural_scope = memo || {
+    (
+        Schedule::Seq(List(Schedule::Saturate(scope::readers), Schedule::Saturate(scope::dependencies))),
+        scope::outputs,
+    )
+};

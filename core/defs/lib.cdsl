@@ -1,5 +1,6 @@
 pub mod dialects;
 pub mod ir;
+mod eqsat_link;
 pub mod eqsat;
 pub mod analysis;
 pub mod passes;

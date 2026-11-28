@@ -273,7 +273,7 @@ fn print_pairs(
         if index > 0 {
             fmt.write(", ")?;
         }
-        fmt.write(format!("%{} = %{}", port.number(), init.number()))?;
+        fmt.write(format!("%{} = %{}", port.number(), fmt.value_number(*init)))?;
     }
     Ok(())
 }
@@ -332,7 +332,7 @@ pub fn print_gamma(
 ) -> Result<(), std::fmt::Error> {
     let context = op.context.clone();
     region_format::print_result_prefix(fmt, op)?;
-    fmt.write(format!("{name} %{}", predicate.number()))?;
+    fmt.write(format!("{name} %{}", fmt.value_number(predicate)))?;
     let inputs = slice(&op.operands(), &binding.operands);
     if !inputs.is_empty() {
         fmt.write(" args(")?;

@@ -1,0 +1,16 @@
+pub use std::core::{saturate, extract};
+
+pub mod ir {
+    pub mod rewrites {
+        pub use std::ir::rewrites::*;
+        use std::core::*;
+        let unsupported_attribute: Guard = Guard::Fact(Fact::Neq(int_lit(0), int_lit(0)));
+        pub let no_attr = |name: String| -> Guard {
+            let semantics: Rule(() -> ());
+            match semantics {
+                Rule::Clause(field, _, _) => if field == name { Guard::NoSemantics } else { unsupported_attribute },
+                _ => unsupported_attribute,
+            }
+        };
+    }
+}

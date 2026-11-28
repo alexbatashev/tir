@@ -3,7 +3,6 @@ mod keys;
 mod op_spec;
 mod queries;
 mod records;
-mod revisions;
 
 #[allow(dead_code)]
 mod ir_program {
@@ -65,6 +64,7 @@ struct Registry {
     terms: Rc<Terms>,
     segment_sizes: Sym,
     core_types: bool,
+    op_interfaces: Vec<op_spec::InterfaceRegistration>,
 }
 #[derive(Clone)]
 pub struct Names(Rc<RefCell<Registry>>);
@@ -100,34 +100,29 @@ struct Inner {
     engine: Rc<RefCell<EGraph>>,
     next_id: Arc<AtomicU32>,
     origin: Cell<Option<crate::parse::Span>>,
-    queries: queries::Queries,
-    revisions: revisions::Revisions,
+    keys: keys::Keys,
     constructing: Cell<Option<OpId>>,
 }
 
 impl Context {
     pub fn new() -> Self {
         let mut engine = EGraph::default();
-        ir_program::bind_std_ir_integer_width(
-            engine.database_mut(),
-            tir_symbolic::term::integer_width,
-        )
-        .unwrap_or_else(|error| panic!("IR integer width: {error}"));
-        ir_program::bind_std_ir_type_argument(
-            engine.database_mut(),
-            tir_symbolic::term::type_argument,
-        )
-        .unwrap_or_else(|error| panic!("IR type argument: {error}"));
-        ir_program::bind_std_ir_fp_format(engine.database_mut(), tir_symbolic::term::fp_format)
+        ir_program::bind_integer_width(engine.database_mut(), tir_symbolic::term::integer_width)
+            .unwrap_or_else(|error| panic!("IR integer width: {error}"));
+        ir_program::bind_type_argument(engine.database_mut(), tir_symbolic::term::type_argument)
+            .unwrap_or_else(|error| panic!("IR type argument: {error}"));
+        ir_program::bind_fp_format(engine.database_mut(), tir_symbolic::term::fp_format)
             .unwrap_or_else(|error| panic!("IR floating-point format: {error}"));
-        attribute_store::bind_integer_attributes(engine.database_mut())
-            .unwrap_or_else(|error| panic!("IR integer attributes: {error}"));
         op_spec::bind_native(&mut engine);
-        ir_program::attach(&mut engine).unwrap_or_else(|error| panic!("IR rules: {error}"));
-        keys::install(&mut engine).expect("IR entity keys");
-        let queries = queries::Queries::new(engine.database());
-        op_spec::install(&mut engine);
-        let revisions = revisions::Revisions::new(engine.database());
+        ir_program::install_schema(engine.database_mut()).expect(stringify!(IR schema));
+        crate::passes::eqsat::generated::bind_ir_lowering_integer_attribute(
+            engine.database_mut(),
+            attribute_store::integer,
+        )
+        .expect(stringify!(typed integer attributes));
+        crate::passes::eqsat::generated::install_schema(engine.database_mut())
+            .expect(stringify!(EqSat definition schema));
+        let keys = keys::install(&mut engine).expect(stringify!(IR entity keys));
         let engine = Rc::new(RefCell::new(engine));
         let next_id = Arc::new(AtomicU32::new(0));
         let terms = Rc::new(Terms::with_engine(engine.clone(), next_id.clone()));
@@ -145,64 +140,63 @@ impl Context {
                 terms: terms.clone(),
                 segment_sizes,
                 core_types: false,
+                op_interfaces: Vec::new(),
             })),
             engine,
             next_id,
             terms,
             origin: Cell::new(None),
-            queries,
-            revisions,
+            keys,
             constructing: Cell::new(None),
         }))
     }
 
-    /// Borrow the live IR with up-to-date derived relations. After raw edits,
-    /// release the guard and reacquire it to refresh the derived rows.
+    /// Borrow the database that owns the live IR.
     pub fn egraph(&self) -> RefMut<'_, EGraph> {
-        self.0.queries.verification(&mut self.engine());
         self.engine()
     }
 
     pub(crate) fn eqsat_database(&self) -> Result<tir_egglog::Database, tir_egglog::Error> {
-        let mut db = self.egraph().database().clone();
-        attribute_store::bind_integer_attributes(&mut db)?;
-        Ok(db)
+        Ok(self.egraph().database().clone())
     }
 
     pub(crate) fn eqsat_database_with_tables(
         &self,
         tables: &[&tir_egglog::LocalTable],
     ) -> Result<(tir_egglog::Database, Vec<tir_egglog::LocalTable>), tir_egglog::Error> {
-        let (mut db, tables) = self.egraph().database().clone_with_local_tables(tables)?;
-        attribute_store::bind_integer_attributes(&mut db)?;
-        Ok((db, tables))
+        self.egraph().database().clone_with_local_tables(tables)
     }
 
     fn engine(&self) -> RefMut<'_, EGraph> {
         self.0.engine.borrow_mut()
     }
 
-    pub(crate) fn typing_engine(&self) -> Result<RefMut<'_, EGraph>, Error> {
-        drop(self.0.engine.try_borrow_mut().map_err(|_| {
-            Error::VerificationError("IR engine already borrowed during typechecking".into())
-        })?);
-        self.0.queries.verification(&mut self.engine());
-        Ok(self.engine())
-    }
-
     /// Request a fresh evaluation of the structural queries after an external edit.
     pub fn invalidate_indexes(&self) {
-        self.0.queries.invalidate();
+        self.engine()
+            .database_mut()
+            .rebuild()
+            .expect(stringify!(IR rebuild));
     }
 
-    /// Revision of the IR rooted at `root`. Moving an operation or a container
-    /// changes the revisions of both its previous and current enclosing IR.
-    pub fn subtree_revision(&self, root: OpId) -> u64 {
-        self.0.revisions.subtree(self, root)
+    /// A conservative revision of the database containing the subtree.
+    pub fn subtree_revision(&self, _root: OpId) -> u64 {
+        self.ir_revision().1
     }
 
     pub(crate) fn ir_revision(&self) -> (tir_egglog::DatabaseId, u64) {
-        self.0.revisions.all(self.0.engine.borrow().database())
+        let engine = self.0.engine.borrow();
+        let db = engine.database();
+        let revision = db
+            .schema()
+            .tables()
+            .map(|(table, _)| db.table_version(table))
+            .sum();
+        (db.id(), revision)
+    }
+
+    pub(crate) fn next_entity_number(&self) -> u32 {
+        self.0.next_id.load(Ordering::Relaxed)
     }
 
     fn mint(&self) -> u32 {
@@ -704,9 +698,6 @@ impl Context {
     pub(crate) fn block_ops(&self, block: BlockId) -> Vec<OpId> {
         self.members("block", block.raw(), 4)
     }
-    pub(crate) fn block_tail_position(&self, block: BlockId) -> Option<i64> {
-        self.member_tail("block", block.raw()).1
-    }
     // A native container ID belongs to one block or graph. Raw IR may use
     // the same number in both spaces, in which case select the placement too.
     fn member_tail(&self, placement: &str, owner: u32) -> (usize, Option<i64>) {
@@ -758,17 +749,21 @@ impl Context {
             .collect()
     }
     pub(crate) fn subtree_ops(&self, roots: &[OpId]) -> Vec<OpId> {
-        self.0.queries.structure(&mut self.engine());
+        let scoped = queries::reader_at(self);
         roots
             .iter()
             .filter(|&&root| self.has_operation(root))
             .flat_map(|&root| {
                 let mut ops = vec![root];
                 for region in self.op_regions(root) {
+                    let mut engine = self.engine();
+                    let db = engine.database_mut();
+                    let table = scoped.id(db).expect(stringify!(live reader table));
+                    let index = db.add_kept_index(table, &[1], &[]);
+                    let key = [db.base(i64::from(region.raw()))];
                     ops.extend(
-                        self.indexed("ReaderAt", &[1], &[self.int(region.raw())], &[])
-                            .into_iter()
-                            .map(|r| OpId::new(self.integer(r[0]) as u32)),
+                        db.listed(index, &key)
+                            .map(|r| OpId::new(db.base_value::<i64>(r[0]) as u32)),
                     );
                 }
                 ops
@@ -776,18 +771,18 @@ impl Context {
             .collect()
     }
     pub(crate) fn region_under(&self, region: RegionId, root: RegionId) -> bool {
-        self.0.queries.structure(&mut self.engine());
-        (region == root && self.has_region(root))
-            || self.region_parent_op(region).is_some_and(|op| {
-                !self
-                    .indexed(
-                        "ReaderAt",
-                        &[0, 1],
-                        &[self.int(op.raw()), self.int(root.raw())],
-                        &[],
-                    )
-                    .is_empty()
-            })
+        if region == root {
+            return self.has_region(root);
+        }
+        self.region_parent_op(region).is_some_and(|op| {
+            let scoped = queries::reader_at(self);
+            let mut engine = self.engine();
+            let db = engine.database_mut();
+            let table = scoped.id(db).expect(stringify!(live reader table));
+            let index = db.add_kept_index(table, &[0, 1], &[]);
+            let key = [db.base(i64::from(op.raw())), db.base(i64::from(root.raw()))];
+            db.listed(index, &key).next().is_some()
+        })
     }
     pub fn uses_of(&self, value: ValueId) -> Vec<Use> {
         self.indexed("Operand", &[2], &[self.int(value.number())], &[])
@@ -816,13 +811,17 @@ impl Context {
     }
 
     pub(crate) fn sibling_reads(&self, root: RegionId) -> Vec<(OpId, OpId)> {
-        self.0.queries.structure(&mut self.engine());
-        self.indexed("DependsOn", &[0], &[self.int(root.raw())], &[])
-            .into_iter()
+        let scoped = queries::depends_on(self);
+        let mut engine = self.engine();
+        let db = engine.database_mut();
+        let table = scoped.id(db).expect(stringify!(live dependency table));
+        let index = db.add_kept_index(table, &[0], &[]);
+        let key = [db.base(i64::from(root.raw()))];
+        db.listed(index, &key)
             .map(|r| {
                 (
-                    OpId::new(self.integer(r[1]) as u32),
-                    OpId::new(self.integer(r[2]) as u32),
+                    OpId::new(db.base_value::<i64>(r[1]) as u32),
+                    OpId::new(db.base_value::<i64>(r[2]) as u32),
                 )
             })
             .collect()

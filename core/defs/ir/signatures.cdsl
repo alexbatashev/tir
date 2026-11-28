@@ -1,0 +1,52 @@
+use std::core::*;
+use std::ir::{OperationId, OperationKind, TypeId};
+use ir::{Binding, Operand, Operation, Region, Value};
+use ir::scope::{entry_role, region_role, result_role};
+
+let InputCount: Table<OperationId, Int, Merge::Max>;
+let ResultCount: Table<OperationId, Int, Merge::Max>;
+let InputType: Relation<(OperationId, Int, TypeId)>;
+let ResultType: Relation<(OperationId, Int, TypeId)>;
+let Inputs: Relation<(OperationId, Int, Vec<TypeId>)>;
+let Results: Relation<(OperationId, Int, Vec<TypeId>)>;
+let InvalidEntry: Relation<OperationId>;
+let SignatureSite: Relation<(OperationId, OperationKind, Vec<TypeId>, Vec<TypeId>)>;
+
+pub let sites = memo || {
+    let seed<op, kind, place, home, pos, display, loc>: Rule(
+        Operation(op, kind, place, home, pos, display, loc)
+        -> (InputCount(op, 0), ResultCount(op, 0), Inputs(op, 0, vec_empty()), Results(op, 0, vec_empty()))
+    );
+    let input_count<op, slot, v>: Rule(Operand(op, slot, v) -> InputCount(op, slot + 1));
+    let result_count<v, t, op, slot, decl, kind, place, home, pos, display, loc>: Rule((
+        Value(v, t, result_role, op, slot, decl), Operation(op, kind, place, home, pos, display, loc)
+    ) -> ResultCount(op, slot + 1));
+    let input_type<op, slot, v, t, def, owner, index, decl>: Rule((
+        Operand(op, slot, v), Value(v, t, def, owner, index, decl)
+    ) -> InputType(op, slot, t));
+    let result_type<v, t, owner, slot, decl, kind, place, home, pos, display, loc>: Rule((
+        Value(v, t, result_role, owner, slot, decl), Operation(owner, kind, place, home, pos, display, loc)
+    ) -> ResultType(owner, slot, t));
+    let next_input<op, slot, args, t>: Rule((
+        Inputs(op, slot, args), InputType(op, slot, t)
+    ) -> Inputs(op, slot + 1, vec_push(args, t)));
+    let next_result<op, slot, args, t>: Rule((
+        Results(op, slot, args), ResultType(op, slot, t)
+    ) -> Results(op, slot + 1, vec_push(args, t)));
+    let site<op, kind, place, home, pos, display, loc, n, m, inputs, results>: Rule((
+        Operation(op, kind, place, home, pos, display, loc),
+        InputCount(op, n), ResultCount(op, m), Inputs(op, n, inputs), Results(op, m, results)
+    ) -> SignatureSite(op, kind, inputs, results));
+    let entry<r, port, argument, mode, op, region_slot, entry_block, v, vty, def, owner, slot, declared, p, pty, pdecl>: Rule((
+        Binding(r, entry_role, port, argument), Region(r, mode, op, region_slot, entry_block),
+        Operand(op, argument, v), Value(v, vty, def, owner, slot, declared),
+        Value(p, pty, region_role, r, port, pdecl), pty != vty
+    ) -> InvalidEntry(op));
+    (
+        Schedule::Seq(List(
+            Schedule::Saturate(List(seed, input_count, result_count, input_type, result_type, next_input, next_result)),
+            Schedule::Once(List(site, entry)),
+        )),
+        { operations: ir::scope::written_table(site), invalid_entry: ir::scope::written_table(entry) },
+    )
+};

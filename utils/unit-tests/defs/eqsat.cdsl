@@ -2,7 +2,6 @@
 
 use std::core::*;
 use std::ir::{OperationId, OperationKind, ValueId};
-use dialects::test::keep_left;
 
 // Link live IR and EqSat tables by engine name (dev-dependency test crate).
 pub enum Expr {
@@ -30,11 +29,6 @@ let EqSatReplace: Relation<(OperationId, ValueId, ValueId)>;
 let EqSatErase: Relation<(OperationId,)>;
 let EqSatDefinition: Relation<(OperationId, ValueId, Expr)>;
 pub let eqsat_attr_int: Int -> BigInt;
-
-let same<x>: Rewrite(keep_left(x, x) -> x);
-extract rust same => "@ct";
-
-pub let keep_left_rewrites = || -> List<Rewrite> { List(same) };
 
 pub enum ProbeTerm {
     Original,

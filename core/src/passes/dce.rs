@@ -1,14 +1,4 @@
-//! Dead code elimination pass driven by `core/defs/passes/dce.cdsl` and cached
-//! `analysis::value_info` facts.
-
-use crate::analysis::value_info;
-use crate::passes::common::{erase_operations, rule_error};
 use crate::{Context, OpId, Pass, PassError};
-
-#[allow(dead_code)]
-mod generated {
-    include!(concat!(env!("OUT_DIR"), "/dce.rs"));
-}
 
 #[derive(Clone, Default)]
 pub struct DeadCodeEliminationPass;
@@ -26,5 +16,9 @@ impl Pass for DeadCodeEliminationPass {
         "dce"
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {}
+    fn run(&mut self, _op: OpId, _context: &Context) -> Result<(), PassError> {
+        Err(PassError::InvalidRuleSet(
+            stringify!(dce is unavailable in the current IR).into(),
+        ))
+    }
 }

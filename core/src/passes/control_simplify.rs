@@ -1,14 +1,4 @@
-//! Control-flow & structured control-flow simplification pass driven by
-//! `core/defs/passes/control_simplify.cdsl` and cached `analysis::value_info`.
-
-use crate::analysis::value_info;
-use crate::passes::common::{UseSite, apply_edits, rule_error};
-use crate::{Context, OpId, Pass, PassError, RegionId, ValueId};
-
-#[allow(dead_code)]
-mod generated {
-    include!(concat!(env!("OUT_DIR"), "/control_simplify.rs"));
-}
+use crate::{Context, OpId, Pass, PassError};
 
 #[derive(Clone, Default)]
 pub struct ControlSimplifyPass;
@@ -26,5 +16,9 @@ impl Pass for ControlSimplifyPass {
         "control-simplify"
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {}
+    fn run(&mut self, _op: OpId, _context: &Context) -> Result<(), PassError> {
+        Err(PassError::InvalidRuleSet(
+            stringify!(control-simplify is unavailable in the current IR).into(),
+        ))
+    }
 }
