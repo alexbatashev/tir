@@ -521,6 +521,7 @@ pub let vec_not_contains = |v: Atom, x: Atom| -> Fact { Fact::Row("vec-not-conta
 
 pub let set_empty = || -> Atom { Atom::Call("set-empty", List()) };
 pub let set_of = |xs: List<Atom>| -> Atom { Atom::Call("set-of", xs) };
+pub let set1 = |a: Atom| -> Atom { Atom::Call("set-of", List(a)) };
 pub let set_get = |s: Atom, i: Atom| -> Atom { Atom::Call("set-get", List(s, i)) };
 pub let set_index = |s: Atom, x: Atom| -> Atom { Atom::Call("set-index", List(s, x)) };
 pub let set_to_vec = |s: Atom| -> Atom { Atom::Call("set-to-vec", List(s)) };
@@ -535,14 +536,28 @@ pub let set_not_contains = |s: Atom, x: Atom| -> Fact { Fact::Row("set-not-conta
 
 pub let map_empty = || -> Atom { Atom::Call("map-empty", List()) };
 pub let map_of = |kvs: List<Atom>| -> Atom { Atom::Call("map-of", kvs) };
+pub let map1 = |k: Atom, v: Atom| -> Atom { Atom::Call("map-of", List(k, v)) };
 pub let map_get = |m: Atom, k: Atom| -> Atom { Atom::Call("map-get", List(m, k)) };
 pub let map_insert = |m: Atom, k: Atom, v: Atom| -> Atom { Atom::Call("map-insert", List(m, k, v)) };
 pub let map_remove = |m: Atom, k: Atom| -> Atom { Atom::Call("map-remove", List(m, k)) };
 pub let map_union = |a: Atom, b: Atom| -> Atom { Atom::Call("map-union", List(a, b)) };
+pub let map_union_sets = |a: Atom, b: Atom| -> Atom { Atom::Call("map-union-sets", List(a, b)) };
+pub let map_sets_index = |m: Atom, k: Atom, v: Atom| -> Atom { Atom::Call("map-sets-index", List(m, k, v)) };
+pub let map_sets_total = |m: Atom| -> Atom { Atom::Call("map-sets-total", List(m)) };
+pub let map_sets_get = |m: Atom, i: Atom| -> Atom { Atom::Call("map-sets-get", List(m, i)) };
+pub let map_prefix_sum = |m: Atom, k: Atom| -> Atom { Atom::Call("map-prefix-sum", List(m, k)) };
+pub let map_sum = |m: Atom| -> Atom { Atom::Call("map-sum", List(m)) };
 pub let map_length = |m: Atom| -> Atom { Atom::Call("map-length", List(m)) };
 pub let map_contains = |m: Atom, k: Atom| -> Fact { Fact::Row("map-contains", List(m, k)) };
 pub let map_not_contains = |m: Atom, k: Atom| -> Fact { Fact::Row("map-not-contains", List(m, k)) };
 pub let dag_postorder = |roots: Atom, edges: Atom| -> Atom { Atom::Call("dag-postorder", List(roots, edges)) };
+
+pub let set_merge<T>: (Set<T>, Set<T>) -> Set<T>;
+pub let map_merge<K, V>: (Map<K, V>, Map<K, V>) -> Map<K, V>;
+pub let map_merge_sets<K, V>: (Map<K, Set<V>>, Map<K, Set<V>>) -> Map<K, Set<V>>;
+extract egglog set_merge      => "set-union";
+extract egglog map_merge      => "map-union";
+extract egglog map_merge_sets => "map-union-sets";
 
 pub let pair_of = |a: Atom, b: Atom| -> Atom { Atom::Call("pair", List(a, b)) };
 pub let pair_first = |p: Atom| -> Atom { Atom::Call("pair-first", List(p)) };
@@ -576,6 +591,7 @@ extract rust vec_contains     => "@ct";
 extract rust vec_not_contains => "@ct";
 extract rust set_empty        => "@ct";
 extract rust set_of           => "@ct";
+extract rust set1             => "@ct";
 extract rust set_get          => "@ct";
 extract rust set_index        => "@ct";
 extract rust set_to_vec       => "@ct";
@@ -589,10 +605,17 @@ extract rust set_contains     => "@ct";
 extract rust set_not_contains => "@ct";
 extract rust map_empty        => "@ct";
 extract rust map_of           => "@ct";
+extract rust map1             => "@ct";
 extract rust map_get          => "@ct";
 extract rust map_insert       => "@ct";
 extract rust map_remove       => "@ct";
 extract rust map_union        => "@ct";
+extract rust map_union_sets   => "@ct";
+extract rust map_sets_index   => "@ct";
+extract rust map_sets_total   => "@ct";
+extract rust map_sets_get     => "@ct";
+extract rust map_prefix_sum   => "@ct";
+extract rust map_sum          => "@ct";
 extract rust map_length       => "@ct";
 extract rust map_contains     => "@ct";
 extract rust map_not_contains => "@ct";

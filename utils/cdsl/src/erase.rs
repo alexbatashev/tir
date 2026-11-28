@@ -2479,9 +2479,21 @@ fn is_merge_var(v: &Value, lvl: u32) -> bool {
     matches!(v, Value::Neutral(Neutral::Var(_, l)) if *l == lvl)
 }
 
+fn peel_neutral_global(mut n: &Neutral) -> Option<Sym> {
+    loop {
+        match n {
+            Neutral::Global(sym) => return Some(*sym),
+            Neutral::App(head, _) => n = head,
+            _ => return None,
+        }
+    }
+}
+
 fn decode_merge_fn(sig: &Signature, f: &Value) -> Result<MergeKind, Error> {
     match f {
-        Value::Neutral(Neutral::Global(sym)) => Ok(MergeKind::Prim(merge_prim_name(sig, *sym))),
+        Value::Neutral(n) if peel_neutral_global(n).is_some() => Ok(MergeKind::Prim(
+            merge_prim_name(sig, peel_neutral_global(n).unwrap()),
+        )),
         Value::Lam(p0, c0) => {
             let v0 = Rc::new(Value::Neutral(Neutral::Var(*p0, 0)));
             let step = nbe::apply_closure(&sig.values, &sig.interner, c0, v0)?;
@@ -2500,17 +2512,14 @@ fn decode_merge_fn(sig: &Signature, f: &Value) -> Result<MergeKind, Error> {
                         && matches!(
                             inner.as_ref(),
                             Neutral::App(head, a0)
-                                if is_merge_var(a0, 0)
-                                    && matches!(head.as_ref(), Neutral::Global(_))
+                                if is_merge_var(a0, 0) && peel_neutral_global(head).is_some()
                         ) =>
                 {
                     let Neutral::App(head, _) = inner.as_ref() else {
                         unreachable!();
                     };
-                    let Neutral::Global(sym) = head.as_ref() else {
-                        unreachable!();
-                    };
-                    Ok(MergeKind::Prim(merge_prim_name(sig, *sym)))
+                    let sym = peel_neutral_global(head).unwrap();
+                    Ok(MergeKind::Prim(merge_prim_name(sig, sym)))
                 }
                 Value::Neutral(Neutral::Prim(op, args))
                     if args.len() == 2

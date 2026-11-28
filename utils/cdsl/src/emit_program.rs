@@ -317,7 +317,7 @@ fn codec_decode_val(c: &MlCodec, db: &str, val: &str, prim: bool) -> String {
                     let dk = codec_decode_val(&args[0], db, "__k", prim);
                     let dv = codec_decode_val(&args[1], db, "__v", prim);
                     format!(
-                        "{{ let __c = {lookup}; let mut __out = Vec::with_capacity(__c.data.len() / 2); for __kv in __c.data.chunks_exact(2) {{ let __k = __kv[0]; let __v = __kv[1]; __out.push(({dk}, {dv})); }} __out }}"
+                        "{{ let __c = {lookup}; let mut __out = Vec::with_capacity(__c.data.len() / 2); for __kv in __c.data.as_chunks::<2>().0 {{ let __k = __kv[0]; let __v = __kv[1]; __out.push(({dk}, {dv})); }} __out }}"
                     )
                 }
                 ContainerKind::Pair => {
@@ -369,7 +369,7 @@ fn codec_decode_cell(c: &MlCodec, db: &str, val: &str, captured: Option<&str>) -
                     let dk = codec_decode_cell(&args[0], db, "__k", captured);
                     let dv = codec_decode_cell(&args[1], db, "__v", captured);
                     format!(
-                        "{{ let __c = {lookup}; let mut __out = Vec::with_capacity(__c.data.len() / 2); for __kv in __c.data.chunks_exact(2) {{ let __k = __kv[0]; let __v = __kv[1]; __out.push(({dk}, {dv})); }} __out }}"
+                        "{{ let __c = {lookup}; let mut __out = Vec::with_capacity(__c.data.len() / 2); for __kv in __c.data.as_chunks::<2>().0 {{ let __k = __kv[0]; let __v = __kv[1]; __out.push(({dk}, {dv})); }} __out }}"
                     )
                 }
                 ContainerKind::Pair => {
@@ -458,7 +458,7 @@ fn codec_decode_term(c: &MlCodec, arg: &str, box_enum: bool) -> String {
                 let dk = codec_decode_term(&args[0], "__k", false);
                 let dv = codec_decode_term(&args[1], "__v", false);
                 format!(
-                    "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if tag == \"map-empty\" && xs.is_empty() => Vec::new(), ::tir_egglog::Term::App(tag, xs) if tag == \"map-of\" && xs.len() % 2 == 0 => {{ let mut __out = Vec::with_capacity(xs.len() / 2); for __kv in xs.chunks_exact(2) {{ let __k = &__kv[0]; let __v = &__kv[1]; __out.push(({dk}, {dv})); }} __out }}, _ => return Err(invalid()) }}"
+                    "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if tag == \"map-empty\" && xs.is_empty() => Vec::new(), ::tir_egglog::Term::App(tag, xs) if tag == \"map-of\" && xs.len() % 2 == 0 => {{ let mut __out = Vec::with_capacity(xs.len() / 2); for __kv in xs.as_chunks::<2>().0 {{ let __k = &__kv[0]; let __v = &__kv[1]; __out.push(({dk}, {dv})); }} __out }}, _ => return Err(invalid()) }}"
                 )
             }
             ContainerKind::Pair => {

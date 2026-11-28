@@ -1222,9 +1222,29 @@ impl<'a> SchemaEnv<'a> {
                 let (_, elems) = self.container_elems(c)?;
                 Some((vec![c, elems[0]], c))
             }
-            "map-union" => {
+            "map-union" | "map-union-sets" => {
                 let c = *arg_sorts.first()?;
                 Some((vec![c, c], c))
+            }
+            "map-sets-index" => {
+                let c = *arg_sorts.first()?;
+                let (_, map_elems) = self.container_elems(c)?;
+                let (_, set_elems) = self.container_elems(map_elems[1])?;
+                Some((vec![c, map_elems[0], set_elems[0]], s_i64))
+            }
+            "map-sets-total" | "map-sum" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c], s_i64))
+            }
+            "map-sets-get" => {
+                let c = *arg_sorts.first()?;
+                let (_, map_elems) = self.container_elems(c)?;
+                let (_, set_elems) = self.container_elems(map_elems[1])?;
+                Some((vec![c, s_i64], set_elems[0]))
+            }
+            "map-prefix-sum" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, s_i64], s_i64))
             }
             "dag-postorder" => {
                 let v = *arg_sorts.first()?;
@@ -1369,6 +1389,7 @@ fn child_expected_sort(
         | "set-diff"
         | "set-intersect"
         | "map-union"
+        | "map-union-sets"
         | "multiset-sum"
         | "multiset-subtract"
         | "multiset-subtract-swapped"

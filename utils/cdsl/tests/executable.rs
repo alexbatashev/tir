@@ -1121,3 +1121,109 @@ pub let run: Schedule = Schedule::Once(List(make_blocks));
     let expected = db.lookup(at_tbl, &[db.find(entry)]).unwrap();
     assert_eq!(db.find(after), db.find(expected));
 }
+
+#[test]
+fn ranked_grouping_and_prefix_sum_primitives_work_end_to_end() {
+    let mut checked = compile_source(
+        r#"
+use std::core::*;
+
+pub type Node;
+extract egglog Node => "Node";
+
+let FreshNode: Fresh<Int, Node>;
+
+pub let Grouped: Table<Int, Map<Int, Set<Node>>, Merge::With(map_merge_sets)>;
+pub let Weights: Table<Int, Map<Int, Int>, Merge::With(map_merge)>;
+pub let RankIdx: Relation<(Int, Int)>;
+pub let RankTotal: Relation<Int>;
+pub let RankGetOk: Relation<Int>;
+pub let PrefixOut: Relation<(Int, Int)>;
+pub let SumOut: Relation<Int>;
+
+let seed: Rule(() -> (
+    Grouped(0, map1(10, set1(FreshNode(1)))),
+    Grouped(0, map1(-2, set1(FreshNode(2)))),
+    Grouped(0, map1(0, set1(FreshNode(3)))),
+    Grouped(0, map1(0, set1(FreshNode(4)))),
+    Weights(0, map1(5, 100)),
+    Weights(0, map1(1, 3)),
+    Weights(0, map1(3, 7))
+));
+
+let query<g, w>: Rule((Grouped(0, g), Weights(0, w)) -> (
+    RankIdx(2, map_sets_index(g, -2, FreshNode(2))),
+    RankIdx(1, map_sets_index(g, 10, FreshNode(1))),
+    RankTotal(map_sets_total(g)),
+    RankGetOk(map_sets_index(g, -2, map_sets_get(g, 0))),
+    PrefixOut(0, map_prefix_sum(w, 0)),
+    PrefixOut(3, map_prefix_sum(w, 3)),
+    PrefixOut(5, map_prefix_sum(w, 5)),
+    PrefixOut(9, map_prefix_sum(w, 9)),
+    SumOut(map_sum(w))
+));
+
+pub let run: Schedule = Schedule::Seq(List(
+    Schedule::Once(List(seed)),
+    Schedule::Once(List(query))
+));
+"#,
+    )
+    .unwrap();
+    let ml = checked
+        .erase_for_mode(None, tir_cdsl::erase::EraseMode::Program)
+        .unwrap();
+    let bundle = ml
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            tir_cdsl::erase::MlDecl::ProgramBundle(b) => Some(b),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut engine = EGraph::default();
+    let db = engine.database_mut();
+    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
+    let mut program = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+    let sched = match &bundle.schedules[0].schedule {
+        tir_cdsl::tegg::IrSchedule::Seq(steps) => Schedule::seq(steps.iter().map(|s| match s {
+            tir_cdsl::tegg::IrSchedule::Run(rs, 1) => Schedule::run(rs),
+            other => panic!("unexpected step: {other:?}"),
+        })),
+        other => panic!("unexpected schedule: {other:?}"),
+    };
+    program.run(db, &sched, &[]).unwrap();
+
+    let mut ranks: Vec<(i64, i64)> = db
+        .rows(db.table("RankIdx").unwrap())
+        .map(|r| (db.base_value::<i64>(r[0]), db.base_value::<i64>(r[1])))
+        .collect();
+    ranks.sort();
+    assert_eq!(ranks, vec![(1, 3), (2, 0)]);
+
+    let totals: Vec<i64> = db
+        .rows(db.table("RankTotal").unwrap())
+        .map(|r| db.base_value::<i64>(r[0]))
+        .collect();
+    assert_eq!(totals, vec![4]);
+
+    let get_ok: Vec<i64> = db
+        .rows(db.table("RankGetOk").unwrap())
+        .map(|r| db.base_value::<i64>(r[0]))
+        .collect();
+    assert_eq!(get_ok, vec![0]);
+
+    let mut prefixes: Vec<(i64, i64)> = db
+        .rows(db.table("PrefixOut").unwrap())
+        .map(|r| (db.base_value::<i64>(r[0]), db.base_value::<i64>(r[1])))
+        .collect();
+    prefixes.sort();
+    assert_eq!(prefixes, vec![(0, 0), (3, 3), (5, 10), (9, 110)]);
+
+    let sums: Vec<i64> = db
+        .rows(db.table("SumOut").unwrap())
+        .map(|r| db.base_value::<i64>(r[0]))
+        .collect();
+    assert_eq!(sums, vec![110]);
+}

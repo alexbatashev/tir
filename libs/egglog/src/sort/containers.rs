@@ -479,6 +479,19 @@ fn pairs(map: &MapContainer) -> impl Iterator<Item = (Value, Value)> + '_ {
     map.data.chunks(2).map(|kv| (kv[0], kv[1]))
 }
 
+// Map entries in canonical key order, using signed `i64` order when keys are `i64`.
+fn ordered_map_entries(
+    ctx: &PrimCtx<'_>,
+    map: &MapContainer,
+    key_is_i64: bool,
+) -> Vec<(Value, Value)> {
+    let mut entries: Vec<(Value, Value)> = pairs(map).collect();
+    if key_is_i64 {
+        entries.sort_by_key(|&(k, _)| ctx.base_value::<i64>(k));
+    }
+    entries
+}
+
 #[rustfmt::skip]
 fn register_map(sort: &Collection<MapKind>, db: &mut Database) {
     let Sorts { c, k, v, i, u, ids } = Sorts::of(sort, db);
@@ -503,6 +516,84 @@ fn register_map(sort: &Collection<MapKind>, db: &mut Database) {
     prim!(db, "map-length", [c] -> i, |ctx; xs: Value| i64::try_from(get::<MapKind>(ctx, xs)?.data.len() / 2).ok());
     prim!(db, "map-contains", [c, k] -> u, |ctx; xs: Value, key: Value| pairs(&get::<MapKind>(ctx, xs)?).any(|kv| kv.0 == key).then_some(()));
     prim!(db, "map-not-contains", [c, k] -> u, |ctx; xs: Value, key: Value| (!pairs(&get::<MapKind>(ctx, xs)?).any(|kv| kv.0 == key)).then_some(()));
+    if let Some(set_sort) = downcast::<SetSort>(&sort.value()) {
+        let elem = Sorts::of(&set_sort, db).k;
+        let set_ids = set_sort.ids();
+        let key_is_i64 = sort.key().name() == "i64";
+        prim!(db, "map-union-sets", [c, c] -> c, |ctx; xs: Value, ys: Value| {
+            let mut by_key: HashMap<Value, Vec<Value>, FxBuildHasher> = HashMap::default();
+            for map_val in [xs, ys] {
+                for (ek, sv) in pairs(&get::<MapKind>(ctx, map_val)?) {
+                    let elems = get::<SetKind>(ctx, sv)?.data;
+                    by_key.entry(ek).or_default().extend(elems);
+                }
+            }
+            let mut out = Vec::with_capacity(by_key.len() * 2);
+            for (ek, elems) in by_key {
+                let set_val = put::<SetKind>(ctx, elems, set_ids)?;
+                out.push(ek);
+                out.push(set_val);
+            }
+            put::<MapKind>(ctx, out, ids)
+        });
+        prim!(db, "map-sets-index", [c, k, elem] -> i, |ctx; xs: Value, key: Value, target: Value| {
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut offset = 0usize;
+            let mut found: Option<i64> = None;
+            for (ek, sv) in ordered_map_entries(ctx, &map, key_is_i64) {
+                let data = get::<SetKind>(ctx, sv)?.data;
+                if ek == key {
+                    let pos = data.binary_search(&target).ok()?;
+                    found = i64::try_from(offset + pos).ok();
+                    break;
+                }
+                offset += data.len();
+            }
+            found
+        });
+        prim!(db, "map-sets-total", [c] -> i, |ctx; xs: Value| {
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut total = 0usize;
+            for (_, sv) in pairs(&map) {
+                total += get::<SetKind>(ctx, sv)?.data.len();
+            }
+            i64::try_from(total).ok()
+        });
+        prim!(db, "map-sets-get", [c, i] -> elem, |ctx; xs: Value, at: i64| {
+            let mut idx = usize::try_from(at).ok()?;
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut found: Option<Value> = None;
+            for (_, sv) in ordered_map_entries(ctx, &map, key_is_i64) {
+                let data = get::<SetKind>(ctx, sv)?.data;
+                if idx < data.len() {
+                    found = Some(data[idx]);
+                    break;
+                }
+                idx -= data.len();
+            }
+            found
+        });
+    }
+    if sort.key().name() == "i64" && sort.value().name() == "i64" {
+        prim!(db, "map-prefix-sum", [c, i] -> i, |ctx; xs: Value, limit: i64| {
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut sum = 0i64;
+            for (ek, ev) in pairs(&map) {
+                if ctx.base_value::<i64>(ek) < limit {
+                    sum = sum.checked_add(ctx.base_value::<i64>(ev))?;
+                }
+            }
+            Some(sum)
+        });
+        prim!(db, "map-sum", [c] -> i, |ctx; xs: Value| {
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut sum = 0i64;
+            for (_, ev) in pairs(&map) {
+                sum = sum.checked_add(ctx.base_value::<i64>(ev))?;
+            }
+            Some(sum)
+        });
+    }
     if let Some(vec_sort) = downcast::<VecSort>(&sort.value())
         && vec_sort.element().name() == sort.key().name()
     {
