@@ -1,6 +1,8 @@
 use std::core::*;
 use tir::ir::types::{Cfg, VaList};
 
+pub mod data;
+
 pub let va_start = op {
     dialect: "cir",
     signature: () -> (result: VaList),

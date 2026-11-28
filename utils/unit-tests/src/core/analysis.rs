@@ -99,7 +99,7 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
     };
     let keys = |ids: &[tir::OpId]| ids.iter().map(|id| id.number()).collect::<BTreeSet<_>>();
 
-    assert!(b.body().remove_op(b_spare));
+    context.insert(tir::InsertionPoint::Root, b_spare);
     let before_b = scope(b.id());
     let after_unrelated_edit = scope(a.id());
     {
@@ -239,4 +239,64 @@ fn cfg_analysis_identifies_loops_branches_and_memory_chains() {
     assert_eq!(mem.region_chain(db).unwrap().count(), 2);
     assert_eq!(mem.sese_branch(db).unwrap().count(), 1);
     assert_eq!(mem.branch_output(db).unwrap().count(), 2);
+}
+
+impl tir::Terminator for super::fixtures::ops::ExitOp {}
+
+impl tir::NonLocalExit for super::fixtures::ops::ExitOp {
+    fn target(&self) -> tir::ExitTarget {
+        tir::ExitTarget::InnermostLoop
+    }
+
+    fn values(&self) -> Vec<tir::ValueId> {
+        self.operands().to_vec()
+    }
+}
+
+#[test]
+fn a_non_local_exit_leaving_the_loop_resolves_to_it() {
+    let (context, module) = super::fixtures::parse(
+        r#"module {
+  %fn_main = func.func @main(%0: !i32) -> !i32 {
+    %1 = constant {value = 0} : !i1
+    %2 = scf.loop (%3 = %0) {
+      scf.switch %1 {
+        ->
+      }
+      {
+        ->
+      }
+      -> %1, %3, %3
+    }
+    -> %2
+  }
+  module_end
+}"#,
+    );
+    super::fixtures::ops::ExitOp::register_interfaces(&context);
+    let function = super::fixtures::module_ops(&context, module.id())[0];
+    let body = context.get_op(function).regions()[0];
+    let loop_op = context
+        .get_region(body)
+        .op_ids()
+        .into_iter()
+        .find(|&op| context.get_op(op).is::<tir::scf::LoopOp>())
+        .expect("the body holds the loop");
+    let loop_body = context.get_op(loop_op).regions()[0];
+    let switch_op = context
+        .get_region(loop_body)
+        .op_ids()
+        .into_iter()
+        .find(|&op| context.get_op(op).is::<tir::scf::SwitchOp>())
+        .expect("the loop holds the switch");
+    let arm = context.get_op(switch_op).regions()[1];
+    let exit = super::fixtures::ops::ExitOpBuilder::new(&context)
+        .values(vec![])
+        .build();
+    context.insert(tir::InsertionPoint::Region(arm), exit.id());
+
+    assert_eq!(
+        tir::analysis::exits::resolve_exit_target(&context, exit.id()).ok(),
+        Some(loop_op)
+    );
 }

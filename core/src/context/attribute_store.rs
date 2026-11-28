@@ -41,7 +41,7 @@ impl Hash for Payload {
 
 impl BaseValue for Payload {}
 
-pub(super) fn encode(context: &Context, value: AttributeValue) -> Value {
+pub(super) fn encode_id(context: &Context, value: AttributeValue) -> i64 {
     let id = context.mint();
     let engine = context.engine();
     let db = engine.database();
@@ -49,7 +49,12 @@ pub(super) fn encode(context: &Context, value: AttributeValue) -> Value {
         key: Key::Native(id),
         value: Arc::new(value),
     });
-    db.base(i64::from(payload.raw()))
+    i64::from(payload.raw())
+}
+
+pub(super) fn encode(context: &Context, value: AttributeValue) -> Value {
+    let raw = encode_id(context, value);
+    context.engine().database().base(raw)
 }
 
 pub(super) fn get(context: &Context, handle: Value) -> Arc<AttributeValue> {

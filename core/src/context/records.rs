@@ -182,24 +182,6 @@ impl Context {
         edit(&mut row);
         self.write_value_record(row);
     }
-
-    pub(super) fn erase_value_record(&self, id: ValueId) {
-        let mut engine = self.engine();
-        let db = engine.database_mut();
-        let keys = &self.0.keys;
-        let v = db.find(Value::new(id.number()));
-        let old_keys: Vec<[Value; 2]> = db
-            .listed(keys.value_spec_by_id, &[v])
-            .flat_map(|spec_row| {
-                db.listed(keys.value_by_spec, &[spec_row[3]])
-                    .map(|vr| [vr[0], vr[1]])
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        for old_key in old_keys {
-            db.remove(keys.value_table, &old_key);
-        }
-    }
 }
 
 pub(super) struct OperationRow {

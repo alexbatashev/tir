@@ -242,8 +242,8 @@ pub(super) fn install(engine: &mut EGraph) -> Result<Keys, Error> {
     let attr_owner_op = ir_program::table_attr_owner_op(db)?;
     let attr_owner_block = ir_program::table_attr_owner_block(db)?;
 
-    let anchor = ir_program::table_values_node_anchor(db)?;
-    let expr = ir_program::table_values_expr_at(db)?;
+    let anchor = ir_program::table_node_anchor(db)?;
+    let expr = ir_program::table_expr_at(db)?;
     let absent_region = db.fresh(region_sort);
 
     Ok(Keys {

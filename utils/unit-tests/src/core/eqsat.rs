@@ -2,7 +2,7 @@ use tir::{
     builtin::{ops, ModuleOp},
     func::FuncOp,
     passes::EqSatPass,
-    Context, OpId, Operation, OperationRef, Pass, PassError, PassManager, Symbol,
+    Context, OpId, Operation, Pass, PassError, PassManager, Symbol,
 };
 
 use super::fixtures::{module_ops, parse_in};
@@ -17,6 +17,11 @@ mod rules {
     include!(concat!(env!("OUT_DIR"), "/eqsat_test_program.rs"));
 }
 
+#[allow(dead_code)]
+pub(super) mod replace_rules {
+    include!(concat!(env!("OUT_DIR"), "/replace_test_program.rs"));
+}
+
 use test_ops::{DeferredAddOp, DeferredXOrOp, KeepLeftOp};
 
 tir::dialect! {
@@ -25,6 +30,29 @@ tir::dialect! {
         operations: [KeepLeftOp, DeferredAddOp, DeferredXOrOp],
         types: [],
     }
+}
+
+fn replace_uses(context: &Context, old: tir::ValueId, new: tir::ValueId) {
+    let mut db = context.database_mut();
+    let mut program = replace_rules::Program::load_local(&mut db, &[]).unwrap();
+    program
+        .insert_replace_use((
+            replace_rules::ValueId::from_raw(old.number()),
+            replace_rules::ValueId::from_raw(new.number()),
+        ))
+        .unwrap();
+    program.replace_uses().unwrap();
+    program.rebuild().unwrap();
+}
+
+pub(super) fn erase_op(context: &Context, op: OpId) {
+    let mut db = context.database_mut();
+    let mut program = replace_rules::Program::load_local(&mut db, &[]).unwrap();
+    program
+        .insert_erase_op((replace_rules::OperationId::from_raw(op.number()),))
+        .unwrap();
+    program.erase_ops().unwrap();
+    program.rebuild().unwrap();
 }
 
 struct LowerTestArithmetic;
@@ -36,6 +64,7 @@ impl Pass for LowerTestArithmetic {
 
     fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
         let function = context.get_op(root).as_op::<FuncOp>().unwrap();
+        let region = function.body_region().id();
         for id in function.body_region().op_ids() {
             let op = context.get_op(id);
             let is_add = op.is::<DeferredAddOp>();
@@ -43,13 +72,20 @@ impl Pass for LowerTestArithmetic {
                 continue;
             }
             let operands = op.operands();
-            let ty = context.get_value(op.results()[0]).ty();
+            let old_result = op.results()[0];
+            let ty = context.get_value(old_result).ty();
             let replacement: Box<dyn Operation> = if is_add {
                 Box::new(ops::addi(context, operands[0], operands[1], ty).build())
             } else {
                 Box::new(ops::xori(context, operands[0], operands[1], ty).build())
             };
-            context.replace_op(&OperationRef::new(op), replacement.as_ref())?;
+            context.insert(tir::InsertionPoint::Region(region), replacement.id());
+            replace_uses(
+                context,
+                old_result,
+                context.get_op(replacement.id()).results()[0],
+            );
+            erase_op(context, id);
         }
         Ok(())
     }
@@ -203,7 +239,7 @@ fn saturation_reads_edits_to_extracted_operations() {
     );
     assert_eq!(product.operands()[1], args[2].id());
 
-    context.set_op_operand(addition.id(), 1, zero);
+    replace_uses(&context, args[1].id(), zero);
     pass.run(factor.id(), &context).unwrap();
     assert_eq!(
         multiply().operands().as_slice(),
@@ -248,7 +284,7 @@ fn nested_extraction_preserves_uses_outside_the_pass_scope() {
         .into_iter()
         .find_map(|id| context.get_op(id).as_op::<ops::AddIOp>())
         .unwrap();
-    context.set_op_operand(addition.id(), 1, low);
+    replace_uses(&context, addition.operands()[1], low);
     pass.run(loop_op.id(), &context).unwrap();
     assert_eq!(returned_value(&context, &capture), high);
     assert!(context.has_value(high));

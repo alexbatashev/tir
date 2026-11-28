@@ -1,4 +1,4 @@
-use std::{any::TypeId, panic::panic_any, rc::Rc};
+use std::{any::TypeId, panic::panic_any};
 
 use tir_egglog::{EGraph, NativeIdentity};
 
@@ -106,19 +106,5 @@ impl Context {
 
     pub(crate) fn kind_has_interface<I: ?Sized + 'static>(&self, kind: &NativeIdentity) -> bool {
         self.find_op_interface::<I>(kind).is_some()
-    }
-
-    pub(crate) fn import_declaration(&self, source: &Self, kind: NativeIdentity) {
-        if schema_for_kind(kind).is_none() {
-            panic_any(kind.as_str());
-        }
-        if Rc::ptr_eq(&self.0.registry, &source.0.registry) {
-            return;
-        }
-        for &entry in &source.registry().op_interfaces {
-            if entry.kind == kind {
-                self.add_interface(entry);
-            }
-        }
     }
 }

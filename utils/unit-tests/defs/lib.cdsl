@@ -2,19 +2,13 @@ use std::core::*;
 
 pub mod dialects;
 pub mod eqsat;
+pub mod replace;
 
 pub let def_reg = op {
     dialect: "dep",
     name: "def",
     rust_name: "DefOp",
     signature: () -> (regs: ..BackendReg),
-    macro_def: true,
-};
-
-pub let update_param = op {
-    dialect: "dep",
-    rust_name: "UpdateParamOp",
-    signature: (rs: Option<BackendReg>) -> (regs: ..BackendReg),
     macro_def: true,
 };
 

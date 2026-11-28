@@ -1172,6 +1172,12 @@ fn emit_generic_parse(sig: &Signature, op: &MlOpDef, bname: &str, out: &mut Stri
                 "                if name == {:?} && let tir::attributes::AttributeValue::Int(integer) = value {{ let Ok(integer) = u64::try_from(integer) else {{ break false; }}; value = tir::attributes::AttributeValue::UInt(integer); }}",
                 a.name
             );
+        } else if ty_s == "Predicate" || ty_s == "?Predicate" {
+            let _ = writeln!(
+                out,
+                "                if name == {:?} && let tir::attributes::AttributeValue::Str(text) = &value {{ let Some(predicate) = tir::attributes::Predicate::parse(text) else {{ return Err((tir::parse::common::Cursor::span(parser), tir::Error::InvalidPredicate(format!(\"{{}}.{{}}\", Self::dialect(), Self::name()), text.to_string()))); }}; value = tir::attributes::AttributeValue::Predicate(predicate); }}",
+                a.name
+            );
         }
     }
     out.push_str(

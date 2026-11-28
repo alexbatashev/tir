@@ -8,6 +8,10 @@ fn main() {
         ("tir-unit-tests::*", OpDef("core_fixtures.rs")),
         ("tir-unit-tests::dialects::test::*", OpDef("eqsat_ops.rs")),
         ("tir-unit-tests::eqsat::*", Program("eqsat_test_program.rs")),
+        (
+            "tir-unit-tests::replace::*",
+            Program("replace_test_program.rs"),
+        ),
     ])
     .unwrap();
     println!("cargo:rerun-if-changed={input}");
