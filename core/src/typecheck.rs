@@ -152,15 +152,27 @@ pub fn check_types(context: &Context) -> Result<(), TypeCheckError> {
         let schema = OP_SCHEMAS
             .iter()
             .find(|schema| (schema.declaration)() == kind.declaration());
-        if let Some(schema) = schema
-            && let Err(error) =
-                check_opdef_attributes(context, &op.attributes(), schema.name, schema.attributes)
-        {
-            return Some(TypeDiagnostic {
-                operation: id,
-                site: ObligationSite::Operation,
-                failure: TypeFailure::Attributes(error.to_string()),
-            });
+        if let Some(schema) = schema {
+            let has_successors = !context.op_successors(id).is_empty();
+            let specs: Vec<_> = if has_successors {
+                schema
+                    .attributes
+                    .iter()
+                    .copied()
+                    .filter(|spec| spec.ty != "Block")
+                    .collect()
+            } else {
+                schema.attributes.to_vec()
+            };
+            if let Err(error) =
+                check_opdef_attributes(context, &op.attributes(), schema.name, &specs)
+            {
+                return Some(TypeDiagnostic {
+                    operation: id,
+                    site: ObligationSite::Operation,
+                    failure: TypeFailure::Attributes(error.to_string()),
+                });
+            }
         }
         let substitution = (|| {
             let schema = schema?;

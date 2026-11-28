@@ -458,3 +458,55 @@ fn insertion_points_place_and_move_operations_without_duplicate_membership() {
     assert_eq!(block.op_ids(), vec![head.id()]);
     assert_eq!(context.insertion_point(tail.id()), InsertionPoint::Root);
 }
+
+#[test]
+fn cfg_terminators_read_successors_without_legacy_blob_attributes() {
+    let context = Context::with_default_dialects();
+    let module = super::fixtures::parse_in(
+        &context,
+        r#"module {
+            func.func @dispatch(%p: !i1, %x: !i32, %s: !i32) -> !i32 {
+                cfg.cond_br %p, ^arm(%x : !i32), ^sw(%s : !i32)
+              ^arm(%a: !i32):
+                cfg.br ^done(%a : !i32)
+              ^sw(%k: !i32):
+                cfg.switch %k : !i32, [
+                  default: ^done(%x : !i32),
+                  10: ^done(%k : !i32)
+                ]
+              ^done(%r: !i32):
+                func.return %r
+            }
+            module_end
+        }"#,
+    );
+
+    let mut before = String::new();
+    tir::print_ir(&module, &context, &mut tir::IRFormatter::new(&mut before)).unwrap();
+
+    // Strip all successor-encoding attributes from cfg.br / cfg.cond_br / cfg.switch,
+    // keeping only `cases` on cfg.switch. Successor + SuccessorArgument remain live.
+    for op_id in super::fixtures::module_ops(&context, module.id()) {
+        let op = context.get_op(op_id);
+        for region in op.regions() {
+            for block in context.get_region(region).block_ids() {
+                for id in context.get_block(block).op_ids() {
+                    let handle = context.get_op(id);
+                    if handle.dialect().as_str() == "cfg" {
+                        let kept = handle
+                            .attributes()
+                            .into_iter()
+                            .filter(|a| context.resolve(a.name) == "cases")
+                            .collect();
+                        context.set_op_attributes(id, kept);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut after = String::new();
+    tir::print_ir(&module, &context, &mut tir::IRFormatter::new(&mut after)).unwrap();
+    assert_eq!(after, before);
+    tir::check_types(&context).unwrap();
+}

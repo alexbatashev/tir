@@ -770,6 +770,27 @@ impl Context {
             .map(|r| RegionId::new(self.integer(r[0]) as u32))
             .collect()
     }
+    pub(crate) fn op_successors(&self, op: OpId) -> Vec<(BlockId, Vec<usize>)> {
+        let op_key = self.int(op.raw());
+        self.indexed(stringify!(Successor), &[0], &[op_key], &[1])
+            .into_iter()
+            .map(|row| {
+                let edge = row[1];
+                let dest = BlockId::new(self.integer(row[2]) as u32);
+                let slots = self
+                    .indexed(
+                        stringify!(SuccessorArgument),
+                        &[0, 1],
+                        &[op_key, edge],
+                        &[2],
+                    )
+                    .into_iter()
+                    .map(|arg| self.integer(arg[3]) as usize)
+                    .collect();
+                (dest, slots)
+            })
+            .collect()
+    }
     pub(crate) fn block_arguments(&self, block: BlockId) -> Vec<Value> {
         self.definitions(Defines::BlockArgument(block))
             .map(|v| self.declared_value(v))
@@ -957,14 +978,18 @@ impl Context {
         }
         let key = self.int(id.raw());
         let op = self.get_op(id);
+        let branch_edges = op
+            .clone()
+            .as_interface::<dyn crate::BranchTerminator>()
+            .map(|branch| branch.successor_operand_slots());
         for name in ["Successor", "SuccessorArgument", "Arm", "Control"] {
             self.erase_by(name, &[0], &[key]);
         }
         for reg in op.regions() {
             self.erase_by("Binding", &[0], &[self.int(reg.raw())]);
         }
-        if let Some(branch) = op.clone().as_interface::<dyn crate::BranchTerminator>() {
-            for (edge, (block, slots)) in branch.successor_operand_slots().into_iter().enumerate() {
+        if let Some(edges) = branch_edges {
+            for (edge, (block, slots)) in edges.into_iter().enumerate() {
                 self.put(
                     "Successor",
                     vec![key, self.int(edge as i64)],

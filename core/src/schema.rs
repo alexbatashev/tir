@@ -22,6 +22,7 @@ pub struct FieldSchema {
 }
 
 /// A named attribute and its declared kind (e.g. `Int`, `Str`, `Type`).
+#[derive(Clone, Copy)]
 pub struct AttrSchema {
     pub name: &'static str,
     pub ty: &'static str,
