@@ -7,15 +7,15 @@ extract rust Invocation => i64;
 extract egglog Invocation => i64;
 
 pub enum Node {
-    Anchor(Int),
+    Anchor(ValueId),
     Apply(OperationKind, TypeId, Vec<Expr>, Vec<BigInt>),
 }
 
 pub enum Expr {
-    At(ValueId, Node, Vec<Node>, RegionId, Invocation),
+    At(ValueId, Node, Vec<OperationId>, RegionId, Invocation),
 }
 
 pub let invocation: Bool -> Invocation;
 pub let invocation_root: Bool -> OperationId;
-pub let operation_address: (Invocation, RegionId, Node) -> OperationId;
-pub let result_address: (Invocation, RegionId, Node) -> ValueId;
+pub let FreshOp: Fresh<(Invocation, RegionId, Node), OperationId>;
+pub let FreshVal: Fresh<(Invocation, RegionId, Node), ValueId>;

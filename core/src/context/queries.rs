@@ -1,4 +1,4 @@
-use tir_egglog::LocalTable;
+use tir_egglog::{LocalTable, Value};
 
 use super::{Context, ir_program};
 
@@ -25,9 +25,9 @@ impl Context {
         let db = engine.database_mut();
         let table = readers.id(db).expect(stringify!(live reader table));
         let index = db.add_kept_index(table, &[0], &[]);
-        let key = [db.base(i64::from(operation.raw()))];
+        let key = [db.find(Value::new(operation.raw()))];
         db.listed(index, &key)
-            .map(|r| crate::RegionId::new(db.base_value::<i64>(r[1]) as u32))
+            .map(|r| crate::RegionId::new(db.find(r[1]).raw()))
             .collect()
     }
 }

@@ -1,6 +1,5 @@
 pub mod cfg;
 pub mod defuse;
-pub(crate) mod destructure;
 pub mod effects;
 pub mod exits;
 pub use defuse::{DefUse, OpRegs, PhysReg, execution_regs, op_regs};

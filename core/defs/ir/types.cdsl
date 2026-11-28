@@ -7,14 +7,14 @@ pub type TypeId;
 pub type AttrHandle;
 
 extract rust ValueId       => "ValueId";
-extract rust RegionId      => "i64";
-extract rust BlockId       => "i64";
+extract rust RegionId      => "RegionId";
+extract rust BlockId       => "BlockId";
 extract rust TypeId        => "i64";
 extract rust AttrHandle    => "i64";
 
-extract egglog ValueId       => "i64";
-extract egglog RegionId      => "i64";
-extract egglog BlockId       => "i64";
+extract egglog ValueId       => "ValueId";
+extract egglog RegionId      => "RegionId";
+extract egglog BlockId       => "BlockId";
 extract egglog TypeId        => "i64";
 extract egglog AttrHandle    => "i64";
 

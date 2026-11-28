@@ -21,6 +21,8 @@ enum Key {
         width: u64,
         bits: tir_egglog::sort::BigInt,
     },
+    Predicate(crate::attributes::Predicate),
+    Segments(Vec<u64>),
 }
 
 impl PartialEq for Payload {
@@ -56,6 +58,25 @@ pub(super) fn get(context: &Context, handle: Value) -> Arc<AttributeValue> {
     let index =
         u32::try_from(db.base_value::<i64>(handle)).expect(stringify!(valid attribute handle));
     db.base_value::<Payload>(Value::new(index)).value
+}
+
+pub(super) fn boolean(context: &tir_egglog::PrimCtx<'_>, handle: i64) -> Option<bool> {
+    let index = u32::try_from(handle).ok()?;
+    let payload = context.base_value::<Payload>(Value::new(index));
+    match payload.value.as_ref() {
+        AttributeValue::Bool(value) => Some(*value),
+        _ => None,
+    }
+}
+
+pub(super) fn case_name(context: &tir_egglog::PrimCtx<'_>, handle: i64) -> Option<String> {
+    let index = u32::try_from(handle).ok()?;
+    let payload = context.base_value::<Payload>(Value::new(index));
+    match payload.value.as_ref() {
+        AttributeValue::Str(s) => Some(s.to_string()),
+        AttributeValue::Predicate(p) => Some(p.name().to_owned()),
+        _ => None,
+    }
 }
 
 pub(super) fn integer(
@@ -105,4 +126,137 @@ pub(super) fn literal(
             })
             .raw(),
     ))
+}
+
+pub(super) fn int_literal(
+    context: &tir_egglog::PrimCtx<'_>,
+    width: i64,
+    value: i64,
+) -> Option<i64> {
+    let bits: tir_egglog::sort::BigInt = value.to_string().parse().ok()?;
+    literal(context, width, bits)
+}
+
+pub(super) fn predicate(context: &tir_egglog::PrimCtx<'_>, name: String) -> Option<i64> {
+    let pred = crate::attributes::Predicate::parse(&name)?;
+    Some(i64::from(
+        context
+            .base(Payload {
+                key: Key::Predicate(pred),
+                value: Arc::new(AttributeValue::Predicate(pred)),
+            })
+            .raw(),
+    ))
+}
+
+pub(super) fn type_value(context: &tir_egglog::PrimCtx<'_>, handle: i64) -> Option<i64> {
+    let index = u32::try_from(handle).ok()?;
+    let payload = context.base_value::<Payload>(Value::new(index));
+    match payload.value.as_ref() {
+        AttributeValue::Type(ty) => Some(i64::from(ty.number())),
+        _ => None,
+    }
+}
+
+pub(super) fn case_at(context: &tir_egglog::PrimCtx<'_>, handle: i64, idx: i64) -> Option<String> {
+    let index = u32::try_from(handle).ok()?;
+    let slot = usize::try_from(idx).ok()?;
+    let payload = context.base_value::<Payload>(Value::new(index));
+    match payload.value.as_ref() {
+        AttributeValue::Array(items) => match items.get(slot)? {
+            AttributeValue::UInt(v) => Some(v.to_string()),
+            AttributeValue::Int(v) => Some(v.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn int_to_string(_: &tir_egglog::PrimCtx<'_>, value: i64) -> Option<String> {
+    Some(value.to_string())
+}
+
+pub(super) fn bit_value(context: &tir_egglog::PrimCtx<'_>, handle: i64) -> Option<i64> {
+    let index = u32::try_from(handle).ok()?;
+    let payload = context.base_value::<Payload>(Value::new(index));
+    match payload.value.as_ref() {
+        AttributeValue::Bool(b) => Some(i64::from(*b)),
+        AttributeValue::Int(0) | AttributeValue::UInt(0) => Some(0),
+        AttributeValue::Int(1 | -1) | AttributeValue::UInt(1) => Some(1),
+        AttributeValue::Wide(limbs) => Some((limbs.first().copied().unwrap_or(0) & 1) as i64),
+        _ => None,
+    }
+}
+
+pub(super) fn inc_last_segment(context: &tir_egglog::PrimCtx<'_>, handle: i64) -> Option<i64> {
+    let index = u32::try_from(handle).ok()?;
+    let payload = context.base_value::<Payload>(Value::new(index));
+    let AttributeValue::Array(items) = payload.value.as_ref() else {
+        return None;
+    };
+    let mut sizes: Vec<u64> = items
+        .iter()
+        .map(|item| match item {
+            AttributeValue::UInt(v) => Some(*v),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    *sizes.last_mut()? += 1;
+    let updated = AttributeValue::Array(
+        sizes
+            .iter()
+            .copied()
+            .map(AttributeValue::UInt)
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    Some(i64::from(
+        context
+            .base(Payload {
+                key: Key::Segments(sizes),
+                value: Arc::new(updated),
+            })
+            .raw(),
+    ))
+}
+
+fn segments(context: &tir_egglog::PrimCtx<'_>, raw: &[i64]) -> Option<i64> {
+    let sizes: Vec<u64> = raw
+        .iter()
+        .map(|&n| u64::try_from(n).ok())
+        .collect::<Option<_>>()?;
+    let value = AttributeValue::Array(
+        sizes
+            .iter()
+            .copied()
+            .map(AttributeValue::UInt)
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    Some(i64::from(
+        context
+            .base(Payload {
+                key: Key::Segments(sizes),
+                value: Arc::new(value),
+            })
+            .raw(),
+    ))
+}
+
+pub(super) fn segments_1(context: &tir_egglog::PrimCtx<'_>, a: i64) -> Option<i64> {
+    segments(context, &[a])
+}
+
+pub(super) fn segments_2(context: &tir_egglog::PrimCtx<'_>, a: i64, b: i64) -> Option<i64> {
+    segments(context, &[a, b])
+}
+
+pub(super) fn segments_4(
+    context: &tir_egglog::PrimCtx<'_>,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+) -> Option<i64> {
+    segments(context, &[a, b, c, d])
 }

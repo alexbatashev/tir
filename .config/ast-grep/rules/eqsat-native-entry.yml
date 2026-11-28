@@ -28,7 +28,7 @@ rule:
           - pattern: db.table(stringify!(Yield))
           - pattern: db.rows(operands)
           - pattern: row.values()
-          - pattern: $ROW.take(3)
+          - pattern: $ROW.take(2)
           - pattern: roots.push(ExtractRoot::Table(yields))
           - pattern: ExtractRoot::Key(operands, $KEY)
           - pattern: ExtractRoot::Table(yields)

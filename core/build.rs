@@ -30,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "core::passes::control_simplify::*",
             Program("control_simplify.rs"),
         ),
+        ("core::passes::destructure::*", Program("destructure.rs")),
         ("core::passes::restructure::*", Program("restructure.rs")),
     ])?;
     Ok(())

@@ -178,6 +178,13 @@ fn saturation_reads_edits_to_extracted_operations() {
         .result();
     let mut pass = EqSatPass::new();
     pass.run(factor.id(), &context).unwrap();
+    let tables_after_first = {
+        let db = context.database();
+        db.schema()
+            .tables()
+            .filter(|(_, table)| db.table(table.name()).is_ok())
+            .count()
+    };
 
     let multiply = || {
         let value = returned_value(&context, &factor);
@@ -204,12 +211,12 @@ fn saturation_reads_edits_to_extracted_operations() {
     );
     tir::check_types(&context).unwrap();
     let db = context.database();
-    assert!(
+    assert_eq!(
         db.schema()
             .tables()
             .filter(|(_, table)| db.table(table.name()).is_ok())
-            .count()
-            <= 20
+            .count(),
+        tables_after_first
     );
 }
 
@@ -275,8 +282,10 @@ fn scoped_values_and_queries_use_their_captured_inputs() {
     assert_scoped_scalars(db);
 
     rules::bind_eqsat_attr_int(db, |_, _| None).unwrap();
-    for term in ["ProbeTerm::Original", "ProbeTerm::Input"] {
-        let constructor = db.table(term).unwrap();
+    for constructor in [
+        rules::table_probe_term_original(db).unwrap(),
+        rules::table_probe_term_input(db).unwrap(),
+    ] {
         db.entry(constructor, &[]).unwrap();
     }
     let mut program = rules::Program::load(db).unwrap();

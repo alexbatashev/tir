@@ -1,7 +1,7 @@
 use std::core::*;
 use ir::types::RegionId;
-use ir::{Block, Operand, Operation, Region, Value, Yield};
-use values::{Expr, Node};
+use ir::{Block, Def, Operand, Operation, OptOp, OptRegion, Place, Region, Value, ValueSpec, Yield};
+use values::Expr;
 
 pub let ReaderAt: Relation<(OperationId, RegionId, OperationId)>;
 pub let DependsOn: Relation<(RegionId, OperationId, OperationId)>;
@@ -23,28 +23,31 @@ pub let operation_role = { let operation: Rule(() -> ()); role_name(operation) }
 
 pub let readers: List<Rule> = {
     let member<node, kind, home, index, display, loc, mode, owner, slot, entry>: Rule((
-        Operation(node, kind, graph_role, home, index, display, loc, Node::Anchor(node)), Region(home, mode, owner, slot, entry)
+        Operation(node, kind, Place::InGraph(home), index, display, loc), Region(home, mode, owner, slot, entry)
     ) -> ReaderAt(node, home, node));
     let block_member<node, kind, block, index, display, loc, home, order>: Rule((
-        Operation(node, kind, block_role, block, index, display, loc, Node::Anchor(node)), Block(block, home, order)
+        Operation(node, kind, Place::InBlock(block), index, display, loc), Block(block, OptRegion::Some(home), order)
     ) -> ReaderAt(node, home, node));
     let enclosing<reader, inner, rep, owner, mode, slot, entry, outer, outer_rep>: Rule((
-        ReaderAt(reader, inner, rep), Region(inner, mode, owner, slot, entry),
+        ReaderAt(reader, inner, rep), Region(inner, mode, OptOp::Some(owner), slot, entry),
         ReaderAt(owner, outer, outer_rep)
     ) -> ReaderAt(reader, outer, outer_rep));
     List(member, block_member, enclosing)
 };
 
 pub let dependencies: List<Rule> = {
-    let operand<reader, row, v, ty, producer, slot, decl, region, rep, kind, position, display, loc, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
-        Operand(reader, row, Node::Anchor(reader), Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), Value(v, ty, result_role, producer, slot, decl, result_stamp_0),
+    let operand<reader, row, v, ty, producer, slot, decl, region, rep, kind, position, display, loc, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
+        Operand(reader, row, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(v, ty, decl)),
         ReaderAt(reader, region, rep),
-        Operation(producer, kind, graph_role, region, position, display, loc, Node::Anchor(producer))
+        Operation(producer, kind, Place::InGraph(region), position, display, loc)
     ) -> DependsOn(region, rep, producer));
-    let yielded<inner, row, v, mode, owner, port, entry, ty, producer, slot, decl, region, rep, kind, position, display, loc, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0, result_stamp_0>: Rule((
-        Yield(inner, row, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)), Region(inner, mode, owner, port, entry),
-        Value(v, ty, result_role, producer, slot, decl, result_stamp_0), ReaderAt(owner, region, rep),
-        Operation(producer, kind, graph_role, region, position, display, loc, Node::Anchor(producer))
+    let yielded<inner, row, v, mode, owner, port, entry, ty, producer, slot, decl, region, rep, kind, position, display, loc, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
+        Yield(inner, row, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+        Region(inner, mode, OptOp::Some(owner), port, entry),
+        Value(Def::Result(producer), slot, ValueSpec::Of(v, ty, decl)),
+        ReaderAt(owner, region, rep),
+        Operation(producer, kind, Place::InGraph(region), position, display, loc)
     ) -> DependsOn(region, rep, producer));
     List(operand, yielded)
 };

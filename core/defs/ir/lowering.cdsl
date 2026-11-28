@@ -1,8 +1,8 @@
 use std::core::*;
-use ir::{Attribute, Block, Operand, Operation, Region, TypeTerm, Value, Yield, integer_width};
-use ir::scope::{block_role, graph_role, operation_role, result_role};
+use ir::{Attribute, AttrOwner, Block, Def, Operand, Operation, OptOp, OptRegion, Place, Region, TypeTerm, Value, ValueSpec, Yield, integer_width};
+use ir::scope::graph_role;
 use ir::types::{AttrHandle, TypeId};
-use values::{Expr, Node, invocation, invocation_root, operation_address, result_address};
+use values::{Expr, FreshOp, FreshVal, Node, invocation, invocation_root};
 use std::bigint::{bigint, shl, sub};
 
 pub let integer_attribute: (AttrHandle, Int) -> BigInt;
@@ -12,60 +12,74 @@ pub let Evidence: Relation<{
     layout_scoped: Bool, without_semantics: Bool,
 }>;
 let Scoped: Relation<OperationId>;
+let HasOpAttr: Relation<(OperationId, String)>;
+
+let op_has_attr<o, k, h>: Rule(Attribute(AttrOwner::Op(o), k, h) -> HasOpAttr(o, k));
 
 let requested<root>: Rule(invocation_root(true) == root -> Scoped(root));
 let graph_member<op, k, r, p, d, l, parent, slot, entry>: Rule((
-    Scoped(parent), Region(r, graph_role, parent, slot, entry),
-    Operation(op, k, graph_role, r, p, d, l, Node::Anchor(op))
+    Scoped(parent), Region(r, graph_role, OptOp::Some(parent), slot, entry),
+    Operation(op, k, Place::InGraph(r), p, d, l)
 ) -> Scoped(op));
 let block_member<op, k, b, p, d, l, r, order, mode, parent, slot, entry>: Rule((
-    Scoped(parent), Region(r, mode, parent, slot, entry), Block(b, r, order),
-    Operation(op, k, block_role, b, p, d, l, Node::Anchor(op))
+    Scoped(parent), Region(r, mode, OptOp::Some(parent), slot, entry), Block(b, OptRegion::Some(r), order),
+    Operation(op, k, Place::InBlock(b), p, d, l)
 ) -> Scoped(op));
 
 let result_use<op, kind, home, position, display, loc, slot, v, node, owners, site, old, current,
-    t, producer, result, declared, pk, pp, ph, ppos, pd, origin>: Rule((
-    Scoped(op), Operation(op, kind, graph_role, home, position, display, loc, Node::Anchor(op)),
-    Operand(op, slot, Node::Anchor(op), Expr::At(v, node, owners, site, old)),
+    t, producer, result, declared, pk, pp, ppos, pd, origin>: Rule((
+    Scoped(op), Operation(op, kind, Place::InGraph(home), position, display, loc),
+    Operand(op, slot, Expr::At(v, node, owners, site, old)),
     invocation(true) == current, current != old,
-    Value(v, t, result_role, producer, result, declared, Node::Anchor(producer)),
-    Operation(producer, pk, pp, ph, ppos, pd, origin, Node::Anchor(producer))
+    Value(Def::Result(producer), result, ValueSpec::Of(v, t, declared)),
+    Operation(producer, pk, pp, ppos, pd, origin)
 ) -> (
-    delete(Operand(op, slot, Node::Anchor(op))),
-    Operand(op, slot, Node::Anchor(op), Expr::At(v, Node::Anchor(v), pair_second(origin), home, current))
+    delete(Operand(op, slot)),
+    Operand(op, slot, Expr::At(v, Node::Anchor(v), pair_second(origin), home, current))
 ));
 
-let parameter_use<op, kind, home, position, display, loc, slot, v, node, owners, site, old,
-    current, t, role, owner, result, declared, stamp>: Rule((
-    Scoped(op), Operation(op, kind, graph_role, home, position, display, loc, Node::Anchor(op)),
-    Operand(op, slot, Node::Anchor(op), Expr::At(v, node, owners, site, old)),
+let port_use<op, kind, home, position, display, loc, slot, v, node, owners, site, old,
+    current, t, owner, result, declared>: Rule((
+    Scoped(op), Operation(op, kind, Place::InGraph(home), position, display, loc),
+    Operand(op, slot, Expr::At(v, node, owners, site, old)),
     invocation(true) == current, current != old,
-    Value(v, t, role, owner, result, declared, stamp), role != result_role
+    Value(Def::RegionPort(owner), result, ValueSpec::Of(v, t, declared))
 ) -> (
-    delete(Operand(op, slot, Node::Anchor(op))),
-    Operand(op, slot, Node::Anchor(op), Expr::At(v, Node::Anchor(v), vec_empty(), home, current))
+    delete(Operand(op, slot)),
+    Operand(op, slot, Expr::At(v, Node::Anchor(v), vec_empty(), home, current))
+));
+
+let block_arg_use<op, kind, home, position, display, loc, slot, v, node, owners, site, old,
+    current, t, owner, result, declared>: Rule((
+    Scoped(op), Operation(op, kind, Place::InGraph(home), position, display, loc),
+    Operand(op, slot, Expr::At(v, node, owners, site, old)),
+    invocation(true) == current, current != old,
+    Value(Def::BlockArg(owner), result, ValueSpec::Of(v, t, declared))
+) -> (
+    delete(Operand(op, slot)),
+    Operand(op, slot, Expr::At(v, Node::Anchor(v), vec_empty(), home, current))
 ));
 
 let yield_value<r, slot, v, body, stamps, site, prior, run, t, op, q, decl, k, pos, disp, loc,
-    owner, region_slot, entry, place, home>: Rule((
-    Scoped(owner), Region(r, graph_role, owner, region_slot, entry),
+    owner, region_slot, entry, place>: Rule((
+    Scoped(owner), Region(r, graph_role, OptOp::Some(owner), region_slot, entry),
     Yield(r, slot, Expr::At(v, body, stamps, site, prior)),
-    Value(v, t, result_role, op, q, decl, Node::Anchor(op)),
-    Operation(op, k, place, home, pos, disp, loc, Node::Anchor(op)),
+    Value(Def::Result(op), q, ValueSpec::Of(v, t, decl)),
+    Operation(op, k, place, pos, disp, loc),
     invocation(true) == run, prior != run
 ) -> (
     delete(Yield(r, slot)),
     Yield(r, slot, Expr::At(v, Node::Anchor(v), pair_second(loc), r, run))
 ));
 
-let guessed_type<v, node, owners, site, run, current, e, t, def, owner, slot, declared, stamp>: Rule((
+let guessed_type<v, node, owners, site, run, current, e, t, def, slot, declared>: Rule((
     Expr::At(v, node, owners, site, run) == e, invocation(true) == current, run == current,
-    Value(v, t, def, owner, slot, declared, stamp)
+    Value(def, slot, ValueSpec::Of(v, t, declared))
 ) -> Evidence(e, t, false, false, false, false));
 
 pub let type_evidence: List<Rule> = List(guessed_type);
 
-pub let seed: List<Rule> = List(requested, graph_member, block_member, result_use, parameter_use, yield_value);
+pub let seed: List<Rule> = List(requested, graph_member, block_member, op_has_attr, result_use, port_use, block_arg_use, yield_value);
 
 let constant_field = match dialects::builtin::constant::<64> {
     OpDef::Define(_, _, _, _, _, attrs, _, _, _, _, _, _, _, _, _, _) => match attrs {
@@ -101,8 +115,8 @@ let application = |kind: Atom, ty: Atom, operands: Atom| -> Atom {
 
 let candidate = |body: Atom, site: Atom, run: Atom| -> Atom {
     let expr<payload, place, epoch, out>: Rule(
-        Expr::At(result_address(epoch, place, payload), payload,
-            vec_of(List(Node::Anchor(operation_address(epoch, place, payload)))), place, epoch) == out -> ()
+        Expr::At(FreshVal(epoch, place, payload), payload,
+            vec_of(List(FreshOp(epoch, place, payload))), place, epoch) == out -> ()
     );
     constructor(expr, List(body, site, run, Atom::UnitLit))
 };
@@ -264,27 +278,25 @@ let actions = |rule: Rule, args: List<Atom>| -> List<Action> {
 
 let store_operation = |body: Atom, kind: Atom, ty: Atom, site: Site| -> List<Action> {
     let define<body, kind, t, s, run>: Rule(() -> (
-        Operation(operation_address(run, s, body), kind, graph_role, s,
+        Operation(FreshOp(run, s, body), kind, Place::InGraph(s),
             0 - 1, 0,
-            pair_of(int_lit(0 - 1), vec_of(List(Node::Anchor(operation_address(run, s, body))))),
-            Node::Anchor(operation_address(run, s, body))),
-        Value(result_address(run, s, body), t, result_role, operation_address(run, s, body),
-            0, 0 - 1, Node::Anchor(operation_address(run, s, body)))
+            pair_of(int_lit(0 - 1), vec_of(List(FreshOp(run, s, body))))),
+        Value(Def::Result(FreshOp(run, s, body)), 0,
+            ValueSpec::Of(FreshVal(run, s, body), t, 0 - 1))
     ));
     actions(define, List(body, kind, ty, site.scope, site.phase))
 };
 
 let store_operand = |body: Atom, site: Site, index: Int, value: Atom| -> List<Action> {
     let port<body, scope, phase, slot, v>: Rule(() ->
-        Operand(operation_address(phase, scope, body), slot,
-            Node::Anchor(operation_address(phase, scope, body)), v));
+        Operand(FreshOp(phase, scope, body), slot, v));
     actions(port, List(body, site.scope, site.phase, int_lit(index), value))
 };
 
 let store_integer = |body: Atom, site: Site, width: Atom, bits: Atom| -> List<Action> {
     let attr<body, scope, phase, w, n>: Rule(() ->
-        Attribute(operation_role, operation_address(phase, scope, body),
-            constant_field, Node::Anchor(operation_address(phase, scope, body)), literal_attribute(w, n)));
+        Attribute(AttrOwner::Op(FreshOp(phase, scope, body)),
+            constant_field, literal_attribute(w, n)));
     actions(attr, List(body, site.scope, site.phase, width, bits))
 };
 
@@ -401,7 +413,7 @@ let same_kind = |left: (OpDef, Option<Int>), right: (OpDef, Option<Int>)| -> Boo
 };
 
 let missing = |op: Atom, field: Atom| -> List<Fact> {
-    let check<o, k>: Rule(!Attribute(operation_role, o, k, Node::Anchor(o)) -> ());
+    let check<o, k>: Rule(!HasOpAttr(o, k) -> ());
     facts_for(check, List(op, field))
 };
 
@@ -435,15 +447,15 @@ let project_one = |source: (OpDef, Option<Int>)| -> List<Rule> {
     let run = Atom::VarId(4);
     let expr = Atom::VarId(5);
     let support = Atom::VarId(27);
-    let possible<v, t, op, k, site, run, e, pos, disp, loc, q, home, place, support>: Rule((
-        Value(v, t, result_role, op, 0, q, Node::Anchor(op)),
-        Operation(op, k, place, home, pos, disp, loc, Node::Anchor(op)),
+    let possible<v, t, op, k, site, run, e, pos, disp, loc, q, place, support>: Rule((
+        Value(Def::Result(op), 0, ValueSpec::Of(v, t, q)),
+        Operation(op, k, place, pos, disp, loc),
         invocation(true) == run,
         pair_second(loc) == support,
         Expr::At(v, Node::Anchor(v), support, site, run) == e
     ) -> ());
     let common = facts_for(possible, List(v, t, op, kind, home, run, expr,
-        Atom::VarId(6), Atom::VarId(7), Atom::VarId(8), Atom::VarId(9), Atom::VarId(25), Atom::VarId(26), support));
+        Atom::VarId(6), Atom::VarId(7), Atom::VarId(8), Atom::VarId(9), Atom::VarId(25), support));
     let field_names = map(atom_name, op_attrs(source._0));
     let plan: Rule(() -> ());
     match plan {
@@ -453,7 +465,7 @@ let project_one = |source: (OpDef, Option<Int>)| -> List<Rule> {
                 let bits = Atom::VarId(11);
                 let width = Atom::VarId(12);
                 let payload<t, op, attr, handle, bits, width, c, args>: Rule((
-                    Attribute(operation_role, op, attr, Node::Anchor(op), handle),
+                    Attribute(AttrOwner::Op(op), attr, handle),
                     TypeTerm(t, c, args), integer_width(args) == width, integer_attribute(handle, width) == bits
                 ) -> ());
                 let fields = facts_for(payload, List(t, op, constant_field, handle, bits, width,
@@ -464,21 +476,21 @@ let project_one = |source: (OpDef, Option<Int>)| -> List<Rule> {
             Option::Some(arity) => {
                 let operand = |i: Int| -> List<Fact> {
                     let slot<op, index, expr, v, n, support, site, epoch>: Rule((
-                        Operand(op, index, Node::Anchor(op), expr),
+                        Operand(op, index, expr),
                         Expr::At(v, n, support, site, epoch) == expr
                     ) -> ());
                     let first = 32 + 4 * i;
                     facts_for(slot, List(op, int_lit(i), Atom::VarId(first), Atom::VarId(first + 1),
                         Atom::VarId(first + 2), Atom::VarId(first + 3), home, run))
                 };
-                let end<op, n>: Rule(!Operand(op, n, Node::Anchor(op)) -> ());
-                let scope<op, container, placement, site>: Rule((
-                    Scoped(op), container == site, placement == graph_role
+                let end<op, n>: Rule(!Operand(op, n) -> ());
+                let scope<op, place, site>: Rule((
+                    Scoped(op), place == Place::InGraph(site)
                 ) -> ());
                 let inputs = slots(arity, 0);
                 let fields = flat_map(|field: Atom| missing(op, field), field_names);
                 let other = append(fields, facts_for(end, List(op, int_lit(arity))));
-                let here = facts_for(scope, List(op, Atom::VarId(25), Atom::VarId(26), home));
+                let here = facts_for(scope, List(op, Atom::VarId(25), home));
                 let args = vec_of(map(|i: Int| Atom::VarId(32 + 4 * i), inputs));
                 List(Rule::Clause(name, append(common, append(here, append(flat_map(operand, inputs), other))),
                     projected(expr, v, support, t, application(kind, t, args), home, run, false, true)))
@@ -500,15 +512,15 @@ let source_declarations = |catalog: List<Rewrite>| -> List<(OpDef, Option<Int>)>
 
 pub let project = |catalog: List<Rewrite>| -> List<Rule> {
     let freeze<op, home, pos, display, loc, v, t, q, node, owners, site, phase, term, input,
-        argument, payload, support, parameter, arg_ty, arg_slot, decl, witness,
-        function, body_slot, entry, place, function_home, fp, fd, fl>: Rule((
-        Operation(op, dialects::builtin::freeze.kind, graph_role, home, pos, display, loc, Node::Anchor(op)),
-        Value(v, t, result_role, op, 0, q, Node::Anchor(op)),
-        Operand(op, 0, Node::Anchor(op), input),
+        argument, payload, support, arg_ty, arg_slot, decl,
+        function, body_slot, entry, place, fp, fd, fl>: Rule((
+        Operation(op, dialects::builtin::freeze.kind, Place::InGraph(home), pos, display, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, t, q)),
+        Operand(op, 0, input),
         Expr::At(argument, payload, support, home, phase) == input,
-        Value(argument, arg_ty, parameter, home, arg_slot, decl, witness), parameter != result_role,
-        Region(home, graph_role, function, body_slot, entry),
-        Operation(function, dialects::func::func.kind, place, function_home, fp, fd, fl, Node::Anchor(function)),
+        Value(Def::RegionPort(home), arg_slot, ValueSpec::Of(argument, arg_ty, decl)),
+        Region(home, graph_role, OptOp::Some(function), body_slot, entry),
+        Operation(function, dialects::func::func.kind, place, fp, fd, fl),
         Expr::At(v, node, owners, site, phase) == term, invocation(true) == phase
     ) -> Evidence(term, t, true, false, false, false));
     let congruence<x, y, n, px, py, site, phase, a, b>: Rule((

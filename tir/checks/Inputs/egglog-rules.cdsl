@@ -1,21 +1,21 @@
 use std::core::*;
 
-mod values { pub enum Node {} }
-use values::Node;
+pub enum Place { Root }
+pub enum AttrOwner { Op(OperationId) }
 
-pub let Operation: Relation<(OperationId, OperationKind, String, Int, Int, Int, Pair<Int, Vec<Node>>, Node)>;
-pub let Attribute: Table<(String, OperationId, String, Node), Int, Merge::Unique>;
+pub let Operation: Relation<(OperationId, OperationKind, Place, Int, Int, Pair<Int, Vec<OperationId>>)>;
+pub let Attribute: Table<(AttrOwner, String), Int, Merge::Unique>;
 pub let Marker: Relation<Int>;
 
 let seed: Rule(
     () -> (Marker(1))
 );
 
-let write<id, kind, parent, position, order, location, stamp>: Rule(
-    (Operation(id, kind, "root", parent, position, order, location, stamp)) ->
+let write<id, kind, position, order, location>: Rule(
+    (Operation(id, kind, Place::Root, position, order, location)) ->
     (
-        Attribute("operation", id, "probe", stamp, 1),
-        Attribute("operation", id, "probe", stamp, 2),
+        Attribute(AttrOwner::Op(id), "probe", 1),
+        Attribute(AttrOwner::Op(id), "probe", 2),
     )
 );
 

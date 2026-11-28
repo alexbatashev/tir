@@ -93,14 +93,11 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
         facts
             .ops(db)
             .unwrap()
+            .map(|row| row.map(|(op,)| op.raw()))
             .collect::<Result<BTreeSet<_>, _>>()
             .unwrap()
     };
-    let keys = |ids: &[tir::OpId]| {
-        ids.iter()
-            .map(|id| (i64::from(id.number()),))
-            .collect::<BTreeSet<_>>()
-    };
+    let keys = |ids: &[tir::OpId]| ids.iter().map(|id| id.number()).collect::<BTreeSet<_>>();
 
     assert!(b.body().remove_op(b_spare));
     let before_b = scope(b.id());

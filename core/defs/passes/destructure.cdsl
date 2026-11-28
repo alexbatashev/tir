@@ -1,0 +1,1820 @@
+// Direct in-database RVSDG-to-CFG destructuring pass (Reissmann §5.1.1).
+// Analyzes demand, legality, live-in state, and lazy feedback captures, then
+// rewrites the live IR tables directly without staging copies or Rust walks.
+
+use std::core::*;
+use std::int::less;
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
+use ir::{
+    Arm, AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp,
+    OptRegion, Place, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, ValueSpec,
+    Yield, int_attribute, integer_width, segments_2,
+};
+use ir::scope::{CyclePath, DependsOn, ReaderAt, cycles, dependencies, readers};
+use values::{Expr, Node};
+
+let merge_int_sets: (Set<Int>, Set<Int>) -> Set<Int>;
+extract egglog merge_int_sets => "set-union";
+let merge_op_sets: (Set<OperationId>, Set<OperationId>) -> Set<OperationId>;
+extract egglog merge_op_sets => "set-union";
+let merge_reg_sets: (Set<RegionId>, Set<RegionId>) -> Set<RegionId>;
+extract egglog merge_reg_sets => "set-union";
+let merge_val_sets: (Set<ValueId>, Set<ValueId>) -> Set<ValueId>;
+extract egglog merge_val_sets => "set-union";
+
+// ── Public pass entry & diagnostic tables ────────────────────────────────────
+
+pub let TargetRoot: Relation<OperationId>;
+pub let UndemandedGraphEffect: Relation<OperationId>;
+pub let UnsupportedGraphCapture: Relation<OperationId>;
+
+// ── Pass-local enums & fresh entity constructors ─────────────────────────────
+
+enum Scope {
+    RegionPart(RegionId, String),
+    CacheMiss(OperationId),
+    CacheBody(OperationId),
+    CfgBlock(BlockId),
+}
+
+enum BlockKey {
+    PartEntry(RegionId, String),
+    CtrlJoin(OperationId),
+    CacheCheck(OperationId),
+    CacheMiss(OperationId),
+    CacheBody(OperationId),
+}
+
+enum OpKey {
+    Term(BlockId),
+    CacheFlagZero(OperationId),
+    CacheFlagOne(OperationId),
+    CachePayloadZero(OperationId, ValueId),
+}
+
+enum ValueKey {
+    StateArg(BlockId, ValueId),
+    CacheFlagArg(OperationId),
+    CacheFlagZero(OperationId),
+    CacheFlagOne(OperationId),
+    CachePayloadHdr(OperationId, ValueId),
+    CachePayloadZero(OperationId, ValueId),
+    CachePayloadBody(OperationId, ValueId),
+}
+
+let DestrBlock: Fresh<BlockKey, BlockId>;
+let DestrOp: Fresh<OpKey, OperationId>;
+let DestrVal: Fresh<ValueKey, ValueId>;
+
+// ── Analysis relations ───────────────────────────────────────────────────────
+
+let ScopeOp: Relation<OperationId>;
+let TargetFunc: Relation<(OperationId, RegionId)>;
+let ActiveFunc: Relation<(OperationId, RegionId)>;
+let RecoveryRegion: Relation<(RegionId, RegionId)>; // (region, func_body)
+let FuncBodyRegion: Relation<RegionId>;
+let StateTypeId: Relation<TypeId>;
+let I1Type: Relation<TypeId>;
+
+let GraphPathLength: Relation<(RegionId, OperationId, Int)>;
+let GraphDepth: Table<(RegionId, OperationId), Int, Merge::Max>;
+let GraphNeededValue: Relation<ValueId>;
+let GraphControlOp: Relation<OperationId>;
+let GraphNeededPort: Relation<(RegionId, Int)>;
+let GraphStrictInput: Relation<(OperationId, Int)>;
+let GraphNeededResult: Relation<(OperationId, Int)>;
+let GraphActiveControl: Relation<OperationId>;
+let GraphLiveYield: Relation<(RegionId, Int, String)>;
+let GraphDemand: Relation<(RegionId, OperationId, String)>;
+let GraphExecution: Relation<(RegionId, String, Int, OperationId)>;
+let GraphLocalState: Relation<(RegionId, String, ValueId)>;
+let GraphLiveInState: Relation<(RegionId, String, ValueId)>;
+let GraphReplayOp: Relation<(RegionId, OperationId)>;
+let DeferredGraphOp: Relation<(RegionId, OperationId)>;
+let DeferredRead: Relation<(RegionId, OperationId, RegionId, String)>;
+let ThetaGraph: Relation<(RegionId, RegionId, OperationId)>;
+let ThetaBody: Relation<RegionId>;
+let CapturedGraphOp: Relation<(RegionId, OperationId)>;
+let DeferredArmInput: Relation<(RegionId, OperationId)>;
+let EagerGraphRead: Relation<(RegionId, OperationId)>;
+let FeedbackCapture: Relation<(RegionId, OperationId)>;
+let FeedbackOwnerSet: Table<(RegionId, OperationId), Set<RegionId>, Merge::With(merge_reg_sets)>;
+let FeedbackOwner: Relation<(RegionId, OperationId, RegionId)>;
+let GraphFeedbackCapture: Relation<(OperationId, Int, OperationId, Bool)>;
+let DelayedGraphOp: Relation<OperationId>;
+
+// ── Lowering & scheduling relations ──────────────────────────────────────────
+
+let HasCache: Relation<OperationId>;
+let HasReplays: Relation<OperationId>;
+let HasFeedbackBody: Relation<(OperationId, RegionId)>;
+let HasExitBody: Relation<RegionId>;
+
+let ScopeOpItem: Relation<(Scope, Int, OperationId)>;
+let ScopeNonEmpty: Relation<Scope>;
+let ScopeKeySet: Table<Scope, Set<Int>, Merge::With(merge_int_sets)>;
+let ScopeKeyGroup: Table<(Scope, Int), Set<OperationId>, Merge::With(merge_op_sets)>;
+let ScopeKeyPrefix: Relation<(Scope, Int, Int)>;
+let ScopeSeq: Relation<(Scope, Int, OperationId)>;
+let ScopeCount: Relation<(Scope, Int)>;
+
+let NeededPortSet: Table<RegionId, Set<Int>, Merge::With(merge_int_sets)>;
+let HasNeededPort: Relation<RegionId>;
+let PortCount: Relation<(RegionId, Int)>;
+let NeededResSet: Table<OperationId, Set<Int>, Merge::With(merge_int_sets)>;
+let HasNeededRes: Relation<OperationId>;
+let ResCount: Relation<(OperationId, Int)>;
+let ArmSlotSet: Table<OperationId, Set<Int>, Merge::With(merge_int_sets)>;
+let ArmSlot: Relation<(OperationId, Int, RegionId, Bool, String)>;
+let ArmArgPrefix: Relation<(OperationId, Int, Int)>;
+let LiveInStateSet: Table<(RegionId, String), Set<ValueId>, Merge::With(merge_val_sets)>;
+let HasLiveInState: Relation<(RegionId, String)>;
+let LiveInStateCount: Relation<(RegionId, String, Int)>;
+let FuncRetValSet: Table<RegionId, Set<Int>, Merge::With(merge_int_sets)>;
+let HasFuncRetVal: Relation<RegionId>;
+let FuncRetValCount: Relation<(RegionId, Int)>;
+let FuncRetStateSet: Table<RegionId, Set<Int>, Merge::With(merge_int_sets)>;
+let HasFuncRetState: Relation<RegionId>;
+let FuncRetStateCount: Relation<(RegionId, Int)>;
+
+let CapPayloadPrefix: Relation<(OperationId, Int, Int)>;
+let CapPayloadSlot: Relation<(OperationId, Int, ValueId, TypeId)>;
+let CapPayloadCount: Relation<(OperationId, Int)>;
+let CapHeaderOffset: Relation<(OperationId, Int)>;
+let ThetaTrueArgCount: Relation<(OperationId, Int)>;
+
+let FuncCtrlSet: Table<RegionId, Set<OperationId>, Merge::With(merge_op_sets)>;
+let CtrlBasePos: Relation<(OperationId, Int)>;
+
+let ScopeEntryBlock: Relation<(Scope, BlockId)>;
+let JoinBlock: Relation<(OperationId, BlockId)>;
+let SegmentBlock: Relation<(Scope, Int, BlockId)>;
+let SegmentPos: Relation<(Scope, Int, Int)>;
+let SegmentEndBlock: Relation<(Scope, BlockId, Int)>;
+let OpPlace: Relation<(OperationId, BlockId, Int)>;
+let OpScope: Relation<(OperationId, Scope, RegionId)>;
+let OpHome: Relation<(OperationId, RegionId)>;
+let CtrlSite: Relation<(OperationId, Scope, BlockId, Int)>;
+let CtrlFuncBody: Relation<(OperationId, RegionId)>;
+
+let CtrlInCfgBlock: Relation<(BlockId, Int, OperationId)>;
+let PrevCfgCtrl: Table<(BlockId, Int), Int, Merge::Max>;
+let HasPrevCfgCtrl: Relation<(BlockId, Int)>;
+let MoveCfgOp: Relation<(OperationId, BlockId, Int, BlockId, Int)>;
+
+let ScopeParent: Relation<(Scope, Scope)>;
+let LocalRemap: Relation<(Scope, ValueId, ValueId)>;
+let HasLocalRemap: Relation<(Scope, ValueId)>;
+let ActiveRemap: Relation<(Scope, ValueId, ValueId)>;
+let HasActiveRemap: Relation<(Scope, ValueId)>;
+let NeedResolve: Relation<(Scope, ValueId)>;
+let Resolved: Relation<(Scope, ValueId, ValueId)>;
+
+let OpOperandRewrite: Relation<(OperationId, Int, ValueId, RegionId)>;
+let YieldRewrite: Relation<(RegionId, Int, ValueId, RegionId)>;
+let ScheduledGraphOp: Relation<OperationId>;
+
+// ── Phase 1: Analysis & legality verification ────────────────────────────────
+
+let phase_target_scope = {
+    let seed<op>: Rule(TargetRoot(op) -> ScopeOp(op));
+    let in_module_graph<m, r, mode, sl, en, op, k, p, d, l>: Rule((
+        ScopeOp(m),
+        Operation(m, dialects::builtin::module.kind, Place::Root, 0, 0, l),
+        Region(r, mode, OptOp::Some(m), sl, en),
+        Operation(op, k, Place::InGraph(r), p, d, l)
+    ) -> ScopeOp(op));
+    let in_module_graph_any<m, mp, mpos, md, ml, r, mode, sl, en, op, k, p, d, l>: Rule((
+        ScopeOp(m),
+        Operation(m, dialects::builtin::module.kind, mp, mpos, md, ml),
+        Region(r, mode, OptOp::Some(m), sl, en),
+        Operation(op, k, Place::InGraph(r), p, d, l)
+    ) -> ScopeOp(op));
+    let in_module_block<m, mp, mpos, md, ml, r, mode, sl, en, b, ord, op, k, p, d, l>: Rule((
+        ScopeOp(m),
+        Operation(m, dialects::builtin::module.kind, mp, mpos, md, ml),
+        Region(r, mode, OptOp::Some(m), sl, en),
+        Block(b, OptRegion::Some(r), ord),
+        Operation(op, k, Place::InBlock(b), p, d, l)
+    ) -> ScopeOp(op));
+    let find_fn<f, pl, pos, d, l, r, mode, en>: Rule((
+        ScopeOp(f),
+        Operation(f, dialects::func::func.kind, pl, pos, d, l),
+        Region(r, mode, OptOp::Some(f), 0, en)
+    ) -> TargetFunc(f, r));
+    let active_graph<f, r, en>: Rule((
+        TargetFunc(f, r),
+        Region(r, "graph", OptOp::Some(f), 0, en)
+    ) -> (ActiveFunc(f, r), FuncBodyRegion(r), RecoveryRegion(r, r)));
+    let active_cfg<f, r, en, b, ord, op, k, p, d, l, g, sel, th, body, pred, pol>: Rule((
+        TargetFunc(f, r),
+        Region(r, "cfg", OptOp::Some(f), 0, en),
+        Block(b, OptRegion::Some(r), ord),
+        Operation(op, k, Place::InBlock(b), p, d, l),
+        Control(op, g, sel, th, body, pred, pol)
+    ) -> (ActiveFunc(f, r), FuncBodyRegion(r), RecoveryRegion(r, r)));
+    let state_ty<ctor, decl, def, ty, args>: Rule((
+        TypeCtor(ctor, "builtin", "state", decl, def),
+        TypeTerm(ty, ctor, args)
+    ) -> StateTypeId(ty));
+    let i1_ty<ctor, decl, def, ty, args>: Rule((
+        TypeCtor(ctor, "builtin", "i", decl, def),
+        TypeTerm(ty, ctor, args),
+        integer_width(args) == 1
+    ) -> I1Type(ty));
+    Schedule::Saturate(List(seed, in_module_graph_any, in_module_block, find_fn, active_graph, active_cfg, state_ty, i1_ty))
+};
+
+let phase_recovery_scope = {
+    let nested<r, fbody, node, gamma, sel, theta, body, pred, polarity, child, mode, slot, entry>: Rule((
+        RecoveryRegion(r, fbody), ReaderAt(node, r, node),
+        Control(node, gamma, sel, theta, body, pred, polarity),
+        Region(child, mode, OptOp::Some(node), slot, entry)
+    ) -> RecoveryRegion(child, fbody));
+    let control<r, fbody, node, gamma, sel, theta, body, pred, polarity>: Rule((
+        RecoveryRegion(r, fbody), ReaderAt(node, r, node),
+        Control(node, gamma, sel, theta, body, pred, polarity)
+    ) -> (GraphControlOp(node), CtrlFuncBody(node, fbody)));
+    Schedule::Saturate(List(nested, control))
+};
+
+let phase_dependency_paths = {
+    let member<r, fbody, node, kind, pos, display, loc>: Rule((
+        RecoveryRegion(r, fbody),
+        Operation(node, kind, Place::InGraph(r), pos, display, loc)
+    ) -> (GraphPathLength(r, node, 0), OpHome(node, r)));
+    let dependency<r, consumer, producer, d>: Rule((
+        DependsOn(r, consumer, producer),
+        GraphPathLength(r, producer, d),
+        !CyclePath(r, consumer, consumer)
+    ) -> GraphPathLength(r, consumer, d + 1));
+    Schedule::Saturate(List(member, dependency))
+};
+
+let phase_dependency_depth = {
+    let longest<r, node, d>: Rule(GraphPathLength(r, node, d) -> GraphDepth(r, node, d));
+    Schedule::Once(List(longest))
+};
+
+let phase_live_bindings = {
+    let function_yield<f, r, en, slot, val, pn, po, ps, pe>: Rule((
+        ActiveFunc(f, r),
+        Region(r, "graph", OptOp::Some(f), 0, en),
+        Yield(r, slot, Expr::At(val, pn, po, ps, pe))
+    ) -> GraphLiveYield(r, slot, "yield"));
+    let cfg_read<r, fbody, block, layout, reader, kind, pos, display, loc, slot, val, pn, po, ps, pe>: Rule((
+        RecoveryRegion(r, fbody), Block(block, OptRegion::Some(r), layout),
+        Operation(reader, kind, Place::InBlock(block), pos, display, loc),
+        Operand(reader, slot, Expr::At(val, pn, po, ps, pe)),
+        !GraphControlOp(reader)
+    ) -> GraphStrictInput(reader, slot));
+    let cfg_control<r, fbody, block, layout, node, kind, pos, display, loc, gamma, sel, theta, body, pred, polarity>: Rule((
+        RecoveryRegion(r, fbody), Block(block, OptRegion::Some(r), layout),
+        Operation(node, kind, Place::InBlock(block), pos, display, loc),
+        Control(node, gamma, sel, theta, body, pred, polarity)
+    ) -> GraphActiveControl(node));
+    let result<node, val, ty, slot, declared>: Rule((
+        GraphNeededValue(val),
+        Value(Def::Result(node), slot, ValueSpec::Of(val, ty, declared))
+    ) -> GraphNeededResult(node, slot));
+    let operands<r, node, d, res_slot, operand, val, pn, po, ps, pe>: Rule((
+        GraphDepth(r, node, d), GraphNeededResult(node, res_slot),
+        Operand(node, operand, Expr::At(val, pn, po, ps, pe)),
+        !GraphControlOp(node)
+    ) -> GraphStrictInput(node, operand));
+    let graph_control<r, node, d, slot, gamma, sel, theta, body, pred, polarity>: Rule((
+        GraphDepth(r, node, d), GraphNeededResult(node, slot),
+        Control(node, gamma, sel, theta, body, pred, polarity)
+    ) -> GraphActiveControl(node));
+    let selector<node, sel, theta, body, pred, polarity>: Rule((
+        GraphActiveControl(node),
+        Control(node, true, sel, theta, body, pred, polarity)
+    ) -> GraphStrictInput(node, sel));
+    let port<r, fbody, port, val, ty, declared>: Rule((
+        RecoveryRegion(r, fbody), GraphNeededValue(val),
+        Value(Def::RegionPort(r), port, ValueSpec::Of(val, ty, declared))
+    ) -> GraphNeededPort(r, port));
+    let theta_init<node, gamma, sel, body, pred, polarity, port, slot>: Rule((
+        GraphActiveControl(node),
+        Control(node, gamma, sel, true, OptRegion::Some(body), pred, polarity),
+        GraphNeededPort(body, port),
+        Binding(body, "entry", port, slot)
+    ) -> GraphStrictInput(node, slot));
+    let strict_operand<node, slot, val, pn, po, ps, pe>: Rule((
+        GraphStrictInput(node, slot),
+        Operand(node, slot, Expr::At(val, pn, po, ps, pe))
+    ) -> GraphNeededValue(val));
+    let gamma_init<node, def, key, arm, port, slot, val, pn, po, ps, pe>: Rule((
+        GraphActiveControl(node), Arm(node, def, key, arm),
+        GraphNeededPort(arm, port), Binding(arm, "entry", port, slot),
+        Operand(node, slot, Expr::At(val, pn, po, ps, pe))
+    ) -> GraphNeededValue(val));
+    let arm<node, slot, body, def, key, index>: Rule((
+        GraphActiveControl(node), GraphNeededResult(node, slot),
+        Arm(node, def, key, body), Binding(body, "exit", slot, index)
+    ) -> GraphLiveYield(body, index, "yield"));
+    let predicate<node, gamma, sel, body, pred, polarity>: Rule((
+        GraphActiveControl(node),
+        Control(node, gamma, sel, true, OptRegion::Some(body), pred, polarity)
+    ) -> GraphLiveYield(body, pred, "head"));
+    let feedback<node, gamma, sel, body, pred, polarity, port, index>: Rule((
+        GraphActiveControl(node),
+        Control(node, gamma, sel, true, OptRegion::Some(body), pred, polarity),
+        GraphNeededPort(body, port), Binding(body, "feedback", port, index)
+    ) -> GraphLiveYield(body, index, "feedback"));
+    let exit<node, slot, gamma, sel, body, pred, polarity, index>: Rule((
+        GraphActiveControl(node), GraphNeededResult(node, slot),
+        Control(node, gamma, sel, true, OptRegion::Some(body), pred, polarity),
+        Binding(body, "exit", slot, index)
+    ) -> GraphLiveYield(body, index, "exit"));
+    let yield_value<r, slot, part, val, pn, po, ps, pe>: Rule((
+        GraphLiveYield(r, slot, part),
+        Yield(r, slot, Expr::At(val, pn, po, ps, pe))
+    ) -> GraphNeededValue(val));
+    Schedule::Saturate(List(
+        function_yield, cfg_read, cfg_control, result, operands, graph_control,
+        selector, port, theta_init, strict_operand, gamma_init, arm,
+        predicate, feedback, exit, yield_value
+    ))
+};
+
+let phase_demand = {
+    let yielded<r, slot, part, val, ty, producer, output, declared, d, pn, po, ps, pe>: Rule((
+        GraphLiveYield(r, slot, part),
+        Yield(r, slot, Expr::At(val, pn, po, ps, pe)),
+        Value(Def::Result(producer), output, ValueSpec::Of(val, ty, declared)),
+        GraphDepth(r, producer, d)
+    ) -> (GraphDemand(r, producer, part), GraphDemand(r, producer, "yield")));
+    let operand<r, member, part, reader, operand, val, ty, producer, slot, declared, d, pn, po, ps, pe>: Rule((
+        GraphDemand(r, member, part), ReaderAt(reader, r, member),
+        GraphStrictInput(reader, operand),
+        Operand(reader, operand, Expr::At(val, pn, po, ps, pe)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(val, ty, declared)),
+        GraphDepth(r, producer, d)
+    ) -> GraphDemand(r, producer, part));
+    let forwarded<r, member, part, reader, arm, def, key, port, operand, val, ty, producer, slot, declared, d, pn, po, ps, pe>: Rule((
+        GraphDemand(r, member, part), ReaderAt(reader, r, member),
+        Arm(reader, def, key, arm), GraphNeededPort(arm, port),
+        Binding(arm, "entry", port, operand),
+        Operand(reader, operand, Expr::At(val, pn, po, ps, pe)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(val, ty, declared)),
+        GraphDepth(r, producer, d)
+    ) -> GraphDemand(r, producer, part));
+    let nested_yield<r, member, part, reader, child, mode, regslot, entry, index, yield_part, val, ty, producer, slot, declared, d, pn, po, ps, pe>: Rule((
+        GraphDemand(r, member, part), ReaderAt(reader, r, member),
+        Region(child, mode, OptOp::Some(reader), regslot, entry),
+        GraphLiveYield(child, index, yield_part),
+        Yield(child, index, Expr::At(val, pn, po, ps, pe)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(val, ty, declared)),
+        GraphDepth(r, producer, d)
+    ) -> GraphDemand(r, producer, part));
+    Schedule::Saturate(List(yielded, operand, forwarded, nested_yield))
+};
+
+let phase_deferred = {
+    let read<r, node, d, pos, display, loc>: Rule((
+        GraphDepth(r, node, d),
+        Operation(node, dialects::ptr::load.kind, Place::InGraph(r), pos, display, loc)
+    ) -> DeferredGraphOp(r, node));
+    let call<r, node, d, pos, display, loc>: Rule((
+        GraphDepth(r, node, d),
+        Operation(node, dialects::func::call.kind, Place::InGraph(r), pos, display, loc)
+    ) -> DeferredGraphOp(r, node));
+    let loop_node<r, node, d, flag, sel, body, pred, polarity>: Rule((
+        GraphDepth(r, node, d),
+        Control(node, flag, sel, true, OptRegion::Some(body), pred, polarity)
+    ) -> (DeferredGraphOp(r, node), ThetaGraph(r, body, node)));
+    let gamma_yield<r, node, d, def, key, arm, slot, val, ty, home, producer, output, declared, pn, po, ps, pe>: Rule((
+        GraphDepth(r, node, d), Arm(node, def, key, arm),
+        GraphLiveYield(arm, slot, "yield"),
+        Yield(arm, slot, Expr::At(val, pn, po, ps, pe)),
+        Value(Def::Result(producer), output, ValueSpec::Of(val, ty, declared)),
+        DeferredGraphOp(home, producer)
+    ) -> (DeferredGraphOp(r, node), GraphReplayOp(r, node)));
+    let gamma_selector<r, node, d, sel, theta, body, pred, polarity, val, ty, home, producer, output, declared, pn, po, ps, pe>: Rule((
+        GraphDepth(r, node, d),
+        Control(node, true, sel, theta, body, pred, polarity),
+        Operand(node, sel, Expr::At(val, pn, po, ps, pe)),
+        Value(Def::Result(producer), output, ValueSpec::Of(val, ty, declared)),
+        DeferredGraphOp(home, producer)
+    ) -> (DeferredGraphOp(r, node), GraphReplayOp(r, node)));
+    let dependent<r, node, d, operand, value, ty, home, producer, slot, declared, pn, po, ps, pe>: Rule((
+        GraphDepth(r, node, d), GraphStrictInput(node, operand),
+        Operand(node, operand, Expr::At(value, pn, po, ps, pe)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(value, ty, declared)),
+        DeferredGraphOp(home, producer)
+    ) -> DeferredGraphOp(r, node));
+    Schedule::Saturate(List(read, call, loop_node, gamma_yield, gamma_selector, dependent))
+};
+
+let phase_theta_bodies = {
+    let body<node, flag, sel, body, pred, polarity>: Rule(
+        Control(node, flag, sel, true, OptRegion::Some(body), pred, polarity) -> ThetaBody(body)
+    );
+    Schedule::Once(List(body))
+};
+
+let phase_deferred_reads = {
+    let read<home, producer, site, reader, operand, value, ty, slot, declared, part, pn, po, ps, pe>: Rule((
+        GraphDemand(site, reader, part), part != "yield",
+        GraphStrictInput(reader, operand),
+        Operand(reader, operand, Expr::At(value, pn, po, ps, pe)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(value, ty, declared)),
+        DeferredGraphOp(home, producer), !DeferredGraphOp(site, reader)
+    ) -> DeferredRead(home, producer, site, part));
+    let region_read<home, producer, site, reader, operand, value, ty, slot, declared, pn, po, ps, pe>: Rule((
+        GraphDemand(site, reader, "yield"), !ThetaBody(site),
+        GraphStrictInput(reader, operand),
+        Operand(reader, operand, Expr::At(value, pn, po, ps, pe)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(value, ty, declared)),
+        DeferredGraphOp(home, producer), !DeferredGraphOp(site, reader)
+    ) -> DeferredRead(home, producer, site, "yield"));
+    let yielded<home, producer, site, index, part, value, ty, slot, declared, pn, po, ps, pe>: Rule((
+        GraphLiveYield(site, index, part),
+        Yield(site, index, Expr::At(value, pn, po, ps, pe)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(value, ty, declared)),
+        DeferredGraphOp(home, producer)
+    ) -> DeferredRead(home, producer, site, part));
+    let dependent<home, reader_home, producer, site, reader, operand, value, ty, slot, declared, part, pn, po, ps, pe>: Rule((
+        DeferredRead(reader_home, reader, site, part), GraphStrictInput(reader, operand),
+        Operand(reader, operand, Expr::At(value, pn, po, ps, pe)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(value, ty, declared)),
+        DeferredGraphOp(home, producer)
+    ) -> DeferredRead(home, producer, site, part));
+    Schedule::Saturate(List(read, region_read, yielded, dependent))
+};
+
+let phase_capture_sites = {
+    let captured<home, node, site, part>: Rule((DeferredRead(home, node, site, part), home != site) -> CapturedGraphOp(home, node));
+    let feedback<home, node, site, loop_op>: Rule((
+        DeferredRead(home, node, site, "feedback"),
+        ThetaGraph(home, site, loop_op)
+    ) -> (FeedbackOwnerSet(home, node, set_of(List(site))), FeedbackCapture(home, node)));
+    let local_yield<home, node>: Rule(DeferredRead(home, node, home, "yield") -> EagerGraphRead(home, node));
+    let local_header<home, node>: Rule(DeferredRead(home, node, home, "head") -> EagerGraphRead(home, node));
+    let arm_input<home, node, gamma, def, key, arm, port, slot, val, ty, result, declared, pn, po, ps, pe>: Rule((
+        GraphActiveControl(gamma), Arm(gamma, def, key, arm),
+        GraphNeededPort(arm, port), Binding(arm, "entry", port, slot),
+        Operand(gamma, slot, Expr::At(val, pn, po, ps, pe)),
+        Value(Def::Result(node), result, ValueSpec::Of(val, ty, declared)),
+        DeferredGraphOp(home, node)
+    ) -> DeferredArmInput(home, node));
+    Schedule::Once(List(captured, feedback, local_yield, local_header, arm_input))
+};
+
+let phase_feedback_owner = {
+    let owner<home, node, sites>: Rule(FeedbackOwnerSet(home, node, sites) -> FeedbackOwner(home, node, set_get(sites, int_lit(0))));
+    Schedule::Once(List(owner))
+};
+
+let phase_capture_legality = {
+    let no_cut<home, node>: Rule((CapturedGraphOp(home, node), !EagerGraphRead(home, node), !FeedbackCapture(home, node)) -> UnsupportedGraphCapture(node));
+    let other_phase<home, node, site, other, part>: Rule((FeedbackOwner(home, node, site), DeferredRead(home, node, other, part), part != "feedback") -> UnsupportedGraphCapture(node));
+    let different<home, node, site, other>: Rule((FeedbackOwner(home, node, site), DeferredRead(home, node, other, "feedback"), site != other) -> UnsupportedGraphCapture(node));
+    let value_type<home, node, site, value, ty, slot, declared, ctor, args, dialect, name, decl, def>: Rule((
+        FeedbackOwner(home, node, site), GraphNeededResult(node, slot),
+        Value(Def::Result(node), slot, ValueSpec::Of(value, ty, declared)),
+        TypeTerm(ty, ctor, args), TypeCtor(ctor, dialect, name, decl, def),
+        !TypeCtor(ctor, "builtin", "i", decl, def)
+    ) -> UnsupportedGraphCapture(node));
+    let conditional_input<home, node>: Rule((DeferredArmInput(home, node), !EagerGraphRead(home, node)) -> UnsupportedGraphCapture(node));
+    let replay_input<home, node, site, replay>: Rule((
+        FeedbackOwner(home, node, site), FeedbackOwner(home, replay, site),
+        DependsOn(home, node, replay), GraphReplayOp(home, replay), !GraphReplayOp(home, node)
+    ) -> UnsupportedGraphCapture(node));
+    let state_input<home, node, site, reader, slot, value, ty, def, vslot, declared, pn, po, ps, pe>: Rule((
+        FeedbackOwner(home, node, site), ReaderAt(reader, home, node),
+        Operand(reader, slot, Expr::At(value, pn, po, ps, pe)),
+        Value(def, vslot, ValueSpec::Of(value, ty, declared)),
+        StateTypeId(ty)
+    ) -> UnsupportedGraphCapture(node));
+    Schedule::Once(List(no_cut, other_phase, different, value_type, conditional_input, replay_input, state_input))
+};
+
+let phase_feedback_captures = {
+    let delay<home, node, site, loop_op, rank>: Rule((
+        FeedbackOwner(home, node, site), ThetaGraph(home, site, loop_op),
+        GraphDepth(home, node, rank), !UnsupportedGraphCapture(node), !GraphReplayOp(home, node)
+    ) -> (GraphFeedbackCapture(loop_op, rank, node, false), DelayedGraphOp(node), HasCache(loop_op)));
+    let replay<home, node, site, loop_op, rank>: Rule((
+        FeedbackOwner(home, node, site), ThetaGraph(home, site, loop_op),
+        GraphDepth(home, node, rank), !UnsupportedGraphCapture(node), GraphReplayOp(home, node)
+    ) -> (GraphFeedbackCapture(loop_op, rank, node, true), DelayedGraphOp(node), HasReplays(loop_op)));
+    Schedule::Once(List(delay, replay))
+};
+
+let phase_execution_parts = {
+    let yielded<r, node, d>: Rule((
+        GraphDepth(r, node, d), GraphDemand(r, node, "yield"),
+        !ThetaBody(r), !DelayedGraphOp(node)
+    ) -> GraphExecution(r, "yield", d, node));
+    let header<r, node, d>: Rule((
+        GraphDepth(r, node, d), GraphDemand(r, node, "head"), !DelayedGraphOp(node)
+    ) -> GraphExecution(r, "head", d, node));
+    let shared<r, node, d>: Rule((
+        GraphDepth(r, node, d), GraphDemand(r, node, "feedback"), GraphDemand(r, node, "exit"), !DelayedGraphOp(node)
+    ) -> GraphExecution(r, "head", d, node));
+    let feedback<r, node, d>: Rule((
+        GraphDepth(r, node, d), GraphDemand(r, node, "feedback"),
+        !GraphDemand(r, node, "head"), !GraphDemand(r, node, "exit"), !DelayedGraphOp(node)
+    ) -> GraphExecution(r, "feedback", d, node));
+    let exit<r, node, d>: Rule((
+        GraphDepth(r, node, d), GraphDemand(r, node, "exit"),
+        !GraphDemand(r, node, "head"), !GraphDemand(r, node, "feedback"), !DelayedGraphOp(node)
+    ) -> GraphExecution(r, "exit", d, node));
+    let undemanded<r, node, d, v, ty, slot, declared>: Rule((
+        GraphDepth(r, node, d), !GraphDemand(r, node, "yield"),
+        Value(Def::Result(node), slot, ValueSpec::Of(v, ty, declared)), StateTypeId(ty)
+    ) -> UndemandedGraphEffect(node));
+    Schedule::Once(List(yielded, header, shared, feedback, exit, undemanded))
+};
+
+let phase_local_state = {
+    let result<r, part, d, member, node, v, ty, slot, declared>: Rule((
+        GraphExecution(r, part, d, member), ReaderAt(node, r, member),
+        Value(Def::Result(node), slot, ValueSpec::Of(v, ty, declared)), StateTypeId(ty)
+    ) -> GraphLocalState(r, part, v));
+    let nested_port<r, part, d, member, owner, body, mode, regslot, entry, v, ty, slot, declared>: Rule((
+        GraphExecution(r, part, d, member), ReaderAt(owner, r, member),
+        Region(body, mode, OptOp::Some(owner), regslot, entry),
+        Value(Def::RegionPort(body), slot, ValueSpec::Of(v, ty, declared)), StateTypeId(ty)
+    ) -> GraphLocalState(r, part, v));
+    let nested_block_arg<r, part, d, member, owner, body, mode, regslot, entry, block, layout, v, ty, slot, declared>: Rule((
+        GraphExecution(r, part, d, member), ReaderAt(owner, r, member),
+        Region(body, mode, OptOp::Some(owner), regslot, entry),
+        Block(block, OptRegion::Some(body), layout),
+        Value(Def::BlockArg(block), slot, ValueSpec::Of(v, ty, declared)), StateTypeId(ty)
+    ) -> GraphLocalState(r, part, v));
+    Schedule::Once(List(result, nested_port, nested_block_arg))
+};
+
+let phase_live_in_state = {
+    let read<r, part, d, member, reader, slot, v, ty, def, port, declared, pn, po, ps, pe>: Rule((
+        GraphExecution(r, part, d, member), part != "head", part != "yield",
+        ReaderAt(reader, r, member), GraphStrictInput(reader, slot),
+        Operand(reader, slot, Expr::At(v, pn, po, ps, pe)),
+        Value(def, port, ValueSpec::Of(v, ty, declared)), StateTypeId(ty),
+        !GraphLocalState(r, part, v)
+    ) -> GraphLiveInState(r, part, v));
+    let forwarded<r, part, d, member, reader, arm, def, key, port, slot, v, ty, vdef, vslot, declared, pn, po, ps, pe>: Rule((
+        GraphExecution(r, part, d, member), part != "head", part != "yield",
+        ReaderAt(reader, r, member), Arm(reader, def, key, arm),
+        GraphNeededPort(arm, port), Binding(arm, "entry", port, slot),
+        Operand(reader, slot, Expr::At(v, pn, po, ps, pe)),
+        Value(vdef, vslot, ValueSpec::Of(v, ty, declared)), StateTypeId(ty),
+        !GraphLocalState(r, part, v)
+    ) -> GraphLiveInState(r, part, v));
+    let nested_yield<r, part, d, member, reader, body, mode, regslot, entry, slot, yield_part, v, ty, vdef, port, declared, pn, po, ps, pe>: Rule((
+        GraphExecution(r, part, d, member), part != "head", part != "yield",
+        ReaderAt(reader, r, member), Region(body, mode, OptOp::Some(reader), regslot, entry),
+        GraphLiveYield(body, slot, yield_part),
+        Yield(body, slot, Expr::At(v, pn, po, ps, pe)),
+        Value(vdef, port, ValueSpec::Of(v, ty, declared)), StateTypeId(ty),
+        !GraphLocalState(r, part, v)
+    ) -> GraphLiveInState(r, part, v));
+    let outgoing<r, part, d, member, slot, v, ty, vdef, vslot, declared, pn, po, ps, pe>: Rule((
+        GraphExecution(r, part, d, member), part != "head", part != "yield",
+        GraphLiveYield(r, slot, part),
+        Yield(r, slot, Expr::At(v, pn, po, ps, pe)),
+        Value(vdef, vslot, ValueSpec::Of(v, ty, declared)), StateTypeId(ty),
+        !GraphLocalState(r, part, v)
+    ) -> GraphLiveInState(r, part, v));
+    Schedule::Once(List(read, forwarded, nested_yield, outgoing))
+};
+
+// ── Phase 2: Ordering, dense slot sets & block allocation ────────────────────
+
+let phase_seed_sets = {
+    let has_fb_exec<op, g, sel, body, pred, pol, d, node>: Rule((
+        GraphActiveControl(op),
+        Control(op, g, sel, true, OptRegion::Some(body), pred, pol),
+        GraphExecution(body, "feedback", d, node)
+    ) -> HasFeedbackBody(op, body));
+    let has_fb_replay<op, g, sel, body, pred, pol>: Rule((
+        GraphActiveControl(op),
+        Control(op, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasReplays(op)
+    ) -> HasFeedbackBody(op, body));
+    let has_exit_exec<body, d, node>: Rule(
+        GraphExecution(body, "exit", d, node) -> HasExitBody(body)
+    );
+
+    // Populate ScopeOpItem for every execution scope
+    let item_yield<r, d, op>: Rule(
+        GraphExecution(r, "yield", d, op) -> (ScopeOpItem(Scope::RegionPart(r, "yield"), d, op), ScheduledGraphOp(op))
+    );
+    let item_head<r, d, op>: Rule(
+        GraphExecution(r, "head", d, op) -> (ScopeOpItem(Scope::RegionPart(r, "head"), d, op), ScheduledGraphOp(op))
+    );
+    let item_exit<r, d, op>: Rule(
+        GraphExecution(r, "exit", d, op) -> (ScopeOpItem(Scope::RegionPart(r, "exit"), d, op), ScheduledGraphOp(op))
+    );
+    let item_fb_uncached<theta, g, sel, body, pred, pol, d, op>: Rule((
+        GraphActiveControl(theta),
+        Control(theta, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(theta),
+        GraphExecution(body, "feedback", d, op)
+    ) -> (ScopeOpItem(Scope::RegionPart(body, "feedback"), 1048576 + d, op), ScheduledGraphOp(op)));
+    let item_replay_uncached<theta, g, sel, body, pred, pol, d, op>: Rule((
+        GraphActiveControl(theta),
+        Control(theta, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(theta),
+        GraphFeedbackCapture(theta, d, op, true)
+    ) -> (ScopeOpItem(Scope::RegionPart(body, "feedback"), d, op), ScheduledGraphOp(op)));
+    let item_cap_miss<theta, d, op>: Rule(
+        GraphFeedbackCapture(theta, d, op, false) -> (ScopeOpItem(Scope::CacheMiss(theta), d, op), ScheduledGraphOp(op))
+    );
+    let item_replay_cached<theta, d, op>: Rule((
+        HasCache(theta),
+        GraphFeedbackCapture(theta, d, op, true)
+    ) -> (ScopeOpItem(Scope::CacheBody(theta), d, op), ScheduledGraphOp(op)));
+    let item_fb_cached<theta, g, sel, body, pred, pol, d, op>: Rule((
+        GraphActiveControl(theta),
+        Control(theta, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(theta),
+        GraphExecution(body, "feedback", d, op)
+    ) -> (ScopeOpItem(Scope::CacheBody(theta), 1048576 + d, op), ScheduledGraphOp(op)));
+
+    // Compacted slot sets
+    let port_set<r, slot>: Rule(GraphNeededPort(r, slot) -> (NeededPortSet(r, set_of(List(slot))), HasNeededPort(r)));
+    let res_set<op, slot>: Rule(GraphNeededResult(op, slot) -> (NeededResSet(op, set_of(List(slot))), HasNeededRes(op)));
+    let arm_set<op, def, key, arm, mode, rsl, en>: Rule((
+        GraphActiveControl(op), Arm(op, def, key, arm),
+        Region(arm, mode, OptOp::Some(op), rsl, en)
+    ) -> ArmSlotSet(op, set_of(List(rsl))));
+    let live_set<r, part, v>: Rule(
+        GraphLiveInState(r, part, v) -> (LiveInStateSet(r, part, set_of(List(v))), HasLiveInState(r, part))
+    );
+    let fn_ret_val<f, r, en, sl, v, ty, def, vsl, decl, pn, po, ps, pe>: Rule((
+        ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
+        Yield(r, sl, Expr::At(v, pn, po, ps, pe)),
+        Value(def, vsl, ValueSpec::Of(v, ty, decl)),
+        !StateTypeId(ty)
+    ) -> (FuncRetValSet(r, set_of(List(sl))), HasFuncRetVal(r)));
+    let fn_ret_state<f, r, en, sl, v, ty, def, vsl, decl, pn, po, ps, pe>: Rule((
+        ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
+        Yield(r, sl, Expr::At(v, pn, po, ps, pe)),
+        Value(def, vsl, ValueSpec::Of(v, ty, decl)),
+        StateTypeId(ty)
+    ) -> (FuncRetStateSet(r, set_of(List(sl))), HasFuncRetState(r)));
+    let ctrl_set<op, fbody>: Rule((
+        GraphActiveControl(op), CtrlFuncBody(op, fbody)
+    ) -> FuncCtrlSet(fbody, set_of(List(op))));
+
+    Schedule::Once(List(
+        has_fb_exec, has_fb_replay, has_exit_exec,
+        item_yield, item_head, item_exit, item_fb_uncached, item_replay_uncached,
+        item_cap_miss, item_replay_cached, item_fb_cached,
+        port_set, res_set, arm_set, live_set, fn_ret_val, fn_ret_state, ctrl_set
+    ))
+};
+
+let phase_order_scopes = {
+    let group_items<s, k, op>: Rule(
+        ScopeOpItem(s, k, op) -> (ScopeNonEmpty(s), ScopeKeySet(s, set_of(List(k))), ScopeKeyGroup(s, k, set_of(List(op))))
+    );
+    let port_cnt_some<r, s>: Rule(NeededPortSet(r, s) -> PortCount(r, set_length(s)));
+    let port_cnt_zero<r, fbody>: Rule((RecoveryRegion(r, fbody), !HasNeededPort(r)) -> PortCount(r, 0));
+    let res_cnt_some<op, s>: Rule(NeededResSet(op, s) -> ResCount(op, set_length(s)));
+    let res_cnt_zero<op>: Rule((GraphActiveControl(op), !HasNeededRes(op)) -> ResCount(op, 0));
+    let cap_res_cnt_zero<theta, d, op>: Rule((GraphFeedbackCapture(theta, d, op, false), !HasNeededRes(op)) -> ResCount(op, 0));
+    let arm_slot<op, def, key, arm, mode, rsl, en, s>: Rule((
+        GraphActiveControl(op), Arm(op, def, key, arm),
+        Region(arm, mode, OptOp::Some(op), rsl, en),
+        ArmSlotSet(op, s)
+    ) -> ArmSlot(op, set_index(s, rsl), arm, def, key));
+    let live_cnt_some<r, part, s>: Rule(LiveInStateSet(r, part, s) -> LiveInStateCount(r, part, set_length(s)));
+    let live_cnt_fb_zero<r, fbody>: Rule((RecoveryRegion(r, fbody), !HasLiveInState(r, "feedback")) -> LiveInStateCount(r, "feedback", 0));
+    let live_cnt_ex_zero<r, fbody>: Rule((RecoveryRegion(r, fbody), !HasLiveInState(r, "exit")) -> LiveInStateCount(r, "exit", 0));
+    let ret_val_cnt_some<r, s>: Rule(FuncRetValSet(r, s) -> FuncRetValCount(r, set_length(s)));
+    let ret_val_cnt_zero<f, r>: Rule((ActiveFunc(f, r), !HasFuncRetVal(r)) -> FuncRetValCount(r, 0));
+    let ret_state_cnt_some<r, s>: Rule(FuncRetStateSet(r, s) -> FuncRetStateCount(r, set_length(s)));
+    let ret_state_cnt_zero<f, r>: Rule((ActiveFunc(f, r), !HasFuncRetState(r)) -> FuncRetStateCount(r, 0));
+    let ctrl_base<op, fbody, s>: Rule((
+        GraphActiveControl(op), CtrlFuncBody(op, fbody), FuncCtrlSet(fbody, s)
+    ) -> CtrlBasePos(op, 100000 + (set_index(s, op) * 1000)));
+    Schedule::Once(List(
+        group_items, port_cnt_some, port_cnt_zero, res_cnt_some, res_cnt_zero, cap_res_cnt_zero,
+        arm_slot, live_cnt_some, live_cnt_fb_zero, live_cnt_ex_zero,
+        ret_val_cnt_some, ret_val_cnt_zero, ret_state_cnt_some, ret_state_cnt_zero, ctrl_base
+    ))
+};
+
+let phase_prefixes = {
+    let scope_start<s, ks>: Rule(ScopeKeySet(s, ks) -> ScopeKeyPrefix(s, 0, 0));
+    let scope_step<s, idx, off, ks, grp>: Rule((
+        ScopeKeyPrefix(s, idx, off),
+        ScopeKeySet(s, ks),
+        less(idx, set_length(ks)) == true,
+        ScopeKeyGroup(s, set_get(ks, idx), grp)
+    ) -> ScopeKeyPrefix(s, idx + 1, off + set_length(grp)));
+    let arm_start<op, s>: Rule(ArmSlotSet(op, s) -> ArmArgPrefix(op, 0, 1));
+    let arm_step<op, idx, off, arm, def, key, cnt>: Rule((
+        ArmArgPrefix(op, idx, off),
+        ArmSlot(op, idx, arm, def, key),
+        PortCount(arm, cnt)
+    ) -> ArmArgPrefix(op, idx + 1, off + cnt));
+    Schedule::Saturate(List(scope_start, scope_step, arm_start, arm_step))
+};
+
+let phase_scope_seq = {
+    let seq<s, k, op, ks, off, grp>: Rule((
+        ScopeOpItem(s, k, op),
+        ScopeKeySet(s, ks),
+        ScopeKeyPrefix(s, set_index(ks, k), off),
+        ScopeKeyGroup(s, k, grp)
+    ) -> ScopeSeq(s, off + set_index(grp, op), op));
+    let count<s, ks, total>: Rule((
+        ScopeKeySet(s, ks),
+        ScopeKeyPrefix(s, set_length(ks), total)
+    ) -> ScopeCount(s, total));
+    Schedule::Once(List(seq, count))
+};
+
+let phase_cap_payloads = {
+    let start<theta>: Rule(HasCache(theta) -> CapPayloadPrefix(theta, 0, 0));
+    let step<theta, idx, off, cap_op, cnt>: Rule((
+        CapPayloadPrefix(theta, idx, off),
+        ScopeSeq(Scope::CacheMiss(theta), idx, cap_op),
+        ResCount(cap_op, cnt)
+    ) -> CapPayloadPrefix(theta, idx + 1, off + cnt));
+    Schedule::Saturate(List(start, step))
+};
+
+let phase_cap_counts = {
+    let slot<theta, idx, off, cap_op, rset, rsl, v, ty, decl>: Rule((
+        CapPayloadPrefix(theta, idx, off),
+        ScopeSeq(Scope::CacheMiss(theta), idx, cap_op),
+        NeededResSet(cap_op, rset),
+        GraphNeededResult(cap_op, rsl),
+        Value(Def::Result(cap_op), rsl, ValueSpec::Of(v, ty, decl))
+    ) -> CapPayloadSlot(theta, off + set_index(rset, rsl), v, ty));
+    let total<theta, n, p_cnt>: Rule((
+        HasCache(theta),
+        ScopeCount(Scope::CacheMiss(theta), n),
+        CapPayloadPrefix(theta, n, p_cnt)
+    ) -> (CapPayloadCount(theta, p_cnt), CapHeaderOffset(theta, 1 + p_cnt)));
+    let no_cache_off<theta, g, sel, body, pred, pol>: Rule((
+        GraphActiveControl(theta),
+        Control(theta, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(theta)
+    ) -> CapHeaderOffset(theta, 0));
+    let true_cnt_cached<theta, g, sel, body, pred, pol, l_cnt>: Rule((
+        GraphActiveControl(theta),
+        Control(theta, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(theta),
+        LiveInStateCount(body, "feedback", l_cnt)
+    ) -> ThetaTrueArgCount(theta, l_cnt));
+    let true_cnt_fb<theta, g, sel, body, pred, pol, l_cnt>: Rule((
+        GraphActiveControl(theta),
+        Control(theta, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(theta),
+        HasFeedbackBody(theta, body),
+        LiveInStateCount(body, "feedback", l_cnt)
+    ) -> ThetaTrueArgCount(theta, l_cnt));
+    let true_cnt_direct<theta, g, sel, body, pred, pol, p_cnt>: Rule((
+        GraphActiveControl(theta),
+        Control(theta, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(theta),
+        !HasFeedbackBody(theta, body),
+        PortCount(body, p_cnt)
+    ) -> ThetaTrueArgCount(theta, p_cnt));
+    Schedule::Once(List(slot, total, no_cache_off, true_cnt_cached, true_cnt_fb, true_cnt_direct))
+};
+
+let phase_plan_blocks = {
+    let fn_entry<f, r, en>: Rule((
+        ActiveFunc(f, r),
+        Region(r, "graph", OptOp::Some(f), 0, en)
+    ) -> (
+        ScopeEntryBlock(Scope::RegionPart(r, "yield"), DestrBlock(BlockKey::PartEntry(r, "yield"))),
+        Block(DestrBlock(BlockKey::PartEntry(r, "yield")), OptRegion::Some(r), 0)
+    ));
+    let arm_entry<op, idx, arm, def, key, fbody, base>: Rule((
+        ArmSlot(op, idx, arm, def, key),
+        RecoveryRegion(arm, fbody),
+        CtrlBasePos(op, base)
+    ) -> (
+        ScopeEntryBlock(Scope::RegionPart(arm, "yield"), DestrBlock(BlockKey::PartEntry(arm, "yield"))),
+        Block(DestrBlock(BlockKey::PartEntry(arm, "yield")), OptRegion::Some(fbody), base + 10 + (idx * 10))
+    ));
+    let theta_hdr<op, g, sel, body, pred, pol, fbody, base>: Rule((
+        GraphActiveControl(op),
+        Control(op, g, sel, true, OptRegion::Some(body), pred, pol),
+        RecoveryRegion(body, fbody),
+        CtrlBasePos(op, base)
+    ) -> (
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), DestrBlock(BlockKey::PartEntry(body, "head"))),
+        Block(DestrBlock(BlockKey::PartEntry(body, "head")), OptRegion::Some(fbody), base + 10)
+    ));
+    let theta_fb_uncached<op, g, sel, body, pred, pol, fbody, base>: Rule((
+        GraphActiveControl(op),
+        Control(op, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(op),
+        HasFeedbackBody(op, body),
+        RecoveryRegion(body, fbody),
+        CtrlBasePos(op, base)
+    ) -> (
+        ScopeEntryBlock(Scope::RegionPart(body, "feedback"), DestrBlock(BlockKey::PartEntry(body, "feedback"))),
+        Block(DestrBlock(BlockKey::PartEntry(body, "feedback")), OptRegion::Some(fbody), base + 40)
+    ));
+    let theta_cached_blks<op, g, sel, body, pred, pol, fbody, base>: Rule((
+        GraphActiveControl(op),
+        Control(op, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(op),
+        RecoveryRegion(body, fbody),
+        CtrlBasePos(op, base)
+    ) -> (
+        Block(DestrBlock(BlockKey::CacheCheck(op)), OptRegion::Some(fbody), base + 20),
+        ScopeEntryBlock(Scope::CacheMiss(op), DestrBlock(BlockKey::CacheMiss(op))),
+        Block(DestrBlock(BlockKey::CacheMiss(op)), OptRegion::Some(fbody), base + 30),
+        ScopeEntryBlock(Scope::CacheBody(op), DestrBlock(BlockKey::CacheBody(op))),
+        Block(DestrBlock(BlockKey::CacheBody(op)), OptRegion::Some(fbody), base + 40)
+    ));
+    let theta_exit<op, g, sel, body, pred, pol, fbody, base>: Rule((
+        GraphActiveControl(op),
+        Control(op, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasExitBody(body),
+        RecoveryRegion(body, fbody),
+        CtrlBasePos(op, base)
+    ) -> (
+        ScopeEntryBlock(Scope::RegionPart(body, "exit"), DestrBlock(BlockKey::PartEntry(body, "exit"))),
+        Block(DestrBlock(BlockKey::PartEntry(body, "exit")), OptRegion::Some(fbody), base + 50)
+    ));
+    let ctrl_join<op, fbody, base>: Rule((
+        GraphActiveControl(op),
+        CtrlFuncBody(op, fbody),
+        CtrlBasePos(op, base)
+    ) -> (
+        JoinBlock(op, DestrBlock(BlockKey::CtrlJoin(op))),
+        Block(DestrBlock(BlockKey::CtrlJoin(op)), OptRegion::Some(fbody), base + 900)
+    ));
+    let cfg_ctrl<op, k, blk, pos, d, l>: Rule((
+        GraphActiveControl(op),
+        Operation(op, k, Place::InBlock(blk), pos, d, l)
+    ) -> CtrlInCfgBlock(blk, pos, op));
+    Schedule::Once(List(
+        fn_entry, arm_entry, theta_hdr, theta_fb_uncached, theta_cached_blks, theta_exit, ctrl_join, cfg_ctrl
+    ))
+};
+
+let phase_cfg_splits = {
+    let prev<blk, cpos, cop, op, k, pos, d, l>: Rule((
+        CtrlInCfgBlock(blk, cpos, cop),
+        Operation(op, k, Place::InBlock(blk), pos, d, l),
+        less(cpos, pos) == true
+    ) -> (PrevCfgCtrl(blk, pos, cpos), HasPrevCfgCtrl(blk, pos)));
+    Schedule::Once(List(prev))
+};
+
+let phase_segments = {
+    let start<s, blk>: Rule(ScopeEntryBlock(s, blk) -> (SegmentBlock(s, 0, blk), SegmentPos(s, 0, 0)));
+    let step_plain<s, i, op, blk, p, home>: Rule((
+        ScopeSeq(s, i, op), !GraphControlOp(op), OpHome(op, home),
+        SegmentBlock(s, i, blk), SegmentPos(s, i, p)
+    ) -> (
+        SegmentBlock(s, i + 1, blk), SegmentPos(s, i + 1, p + 1),
+        OpPlace(op, blk, p), OpScope(op, s, home)
+    ));
+    let step_ctrl<s, i, op, blk, p, jblk>: Rule((
+        ScopeSeq(s, i, op), GraphControlOp(op),
+        SegmentBlock(s, i, blk), SegmentPos(s, i, p),
+        JoinBlock(op, jblk)
+    ) -> (
+        SegmentBlock(s, i + 1, jblk), SegmentPos(s, i + 1, 0),
+        CtrlSite(op, s, blk, p)
+    ));
+    let cfg_ctrl_first<blk, pos, op>: Rule((
+        CtrlInCfgBlock(blk, pos, op), !HasPrevCfgCtrl(blk, pos)
+    ) -> CtrlSite(op, Scope::CfgBlock(blk), blk, pos));
+    let cfg_ctrl_after<blk, pos, op, prev_pos, prev_ctrl, jblk>: Rule((
+        CtrlInCfgBlock(blk, pos, op),
+        PrevCfgCtrl(blk, pos, prev_pos),
+        CtrlInCfgBlock(blk, prev_pos, prev_ctrl),
+        JoinBlock(prev_ctrl, jblk)
+    ) -> CtrlSite(op, Scope::CfgBlock(blk), jblk, (pos - prev_pos) - 1));
+    let cfg_tail_op<blk, pos, op, k, d, l, prev_pos, prev_ctrl, jblk>: Rule((
+        Operation(op, k, Place::InBlock(blk), pos, d, l),
+        !GraphControlOp(op),
+        PrevCfgCtrl(blk, pos, prev_pos),
+        CtrlInCfgBlock(blk, prev_pos, prev_ctrl),
+        JoinBlock(prev_ctrl, jblk)
+    ) -> MoveCfgOp(op, blk, pos, jblk, (pos - prev_pos) - 1));
+    Schedule::Saturate(List(start, step_plain, step_ctrl, cfg_ctrl_first, cfg_ctrl_after, cfg_tail_op))
+};
+
+let phase_segment_ends = {
+    let empty<s, blk>: Rule((ScopeEntryBlock(s, blk), !ScopeNonEmpty(s)) -> SegmentEndBlock(s, blk, 0));
+    let nonempty<s, n, blk, pos>: Rule((ScopeCount(s, n), SegmentBlock(s, n, blk), SegmentPos(s, n, pos)) -> SegmentEndBlock(s, blk, pos));
+    Schedule::Once(List(empty, nonempty))
+};
+
+// ── Phase 3: Lexical value remapping (live-in state & capture cache args) ────
+
+let phase_remap_seed = {
+    let parent_arm<g, s, blk, p, def, key, arm>: Rule((
+        CtrlSite(g, s, blk, p), Arm(g, def, key, arm)
+    ) -> ScopeParent(Scope::RegionPart(arm, "yield"), s));
+    let parent_theta<t, s, blk, p, g, sel, body, pred, pol>: Rule((
+        CtrlSite(t, s, blk, p), Control(t, g, sel, true, OptRegion::Some(body), pred, pol)
+    ) -> (
+        ScopeParent(Scope::RegionPart(body, "head"), s),
+        ScopeParent(Scope::RegionPart(body, "exit"), Scope::RegionPart(body, "head")),
+        ScopeParent(Scope::RegionPart(body, "feedback"), Scope::RegionPart(body, "head")),
+        ScopeParent(Scope::CacheMiss(t), Scope::RegionPart(body, "head")),
+        ScopeParent(Scope::CacheBody(t), Scope::RegionPart(body, "head"))
+    ));
+    let local_fb<t, g, sel, body, pred, pol, blk, v>: Rule((
+        GraphActiveControl(t),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t),
+        ScopeEntryBlock(Scope::RegionPart(body, "feedback"), blk),
+        GraphLiveInState(body, "feedback", v)
+    ) -> (
+        LocalRemap(Scope::RegionPart(body, "feedback"), v, DestrVal(ValueKey::StateArg(blk, v))),
+        HasLocalRemap(Scope::RegionPart(body, "feedback"), v)
+    ));
+    let local_exit<t, g, sel, body, pred, pol, blk, v>: Rule((
+        GraphActiveControl(t),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        ScopeEntryBlock(Scope::RegionPart(body, "exit"), blk),
+        GraphLiveInState(body, "exit", v)
+    ) -> (
+        LocalRemap(Scope::RegionPart(body, "exit"), v, DestrVal(ValueKey::StateArg(blk, v))),
+        HasLocalRemap(Scope::RegionPart(body, "exit"), v)
+    ));
+    let local_miss<t, g, sel, body, pred, pol, blk, v>: Rule((
+        GraphActiveControl(t),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t),
+        ScopeEntryBlock(Scope::CacheMiss(t), blk),
+        GraphLiveInState(body, "feedback", v)
+    ) -> (
+        LocalRemap(Scope::CacheMiss(t), v, DestrVal(ValueKey::StateArg(blk, v))),
+        HasLocalRemap(Scope::CacheMiss(t), v)
+    ));
+    let local_cache_state<t, g, sel, body, pred, pol, blk, v>: Rule((
+        GraphActiveControl(t),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t),
+        ScopeEntryBlock(Scope::CacheBody(t), blk),
+        GraphLiveInState(body, "feedback", v)
+    ) -> (
+        LocalRemap(Scope::CacheBody(t), v, DestrVal(ValueKey::StateArg(blk, v))),
+        HasLocalRemap(Scope::CacheBody(t), v)
+    ));
+    let local_cache_payload<t, p_idx, res_val, res_ty>: Rule(
+        CapPayloadSlot(t, p_idx, res_val, res_ty) -> (
+            LocalRemap(Scope::CacheBody(t), res_val, DestrVal(ValueKey::CachePayloadBody(t, res_val))),
+            HasLocalRemap(Scope::CacheBody(t), res_val)
+        )
+    );
+    Schedule::Once(List(parent_arm, parent_theta, local_fb, local_exit, local_miss, local_cache_state, local_cache_payload))
+};
+
+let phase_remap_prop = {
+    let base<s, orig, mapped>: Rule(LocalRemap(s, orig, mapped) -> (ActiveRemap(s, orig, mapped), HasActiveRemap(s, orig)));
+    let inherit<child, parent, orig, mapped>: Rule((
+        ScopeParent(child, parent),
+        ActiveRemap(parent, orig, mapped),
+        !HasLocalRemap(child, orig)
+    ) -> (ActiveRemap(child, orig, mapped), HasActiveRemap(child, orig)));
+    Schedule::Saturate(List(base, inherit))
+};
+
+let phase_need_resolve = {
+    let gamma_sel<g, s, blk, p, sel, th, b, pred, pol, v, pn, po, ps, pe>: Rule((
+        CtrlSite(g, s, blk, p), Control(g, true, sel, th, b, pred, pol),
+        Operand(g, sel, Expr::At(v, pn, po, ps, pe))
+    ) -> NeedResolve(s, v));
+    let gamma_in<g, s, blk, p, idx, arm, def, key, port, osl, v, pn, po, ps, pe>: Rule((
+        CtrlSite(g, s, blk, p), ArmSlot(g, idx, arm, def, key),
+        GraphNeededPort(arm, port), Binding(arm, "entry", port, osl),
+        Operand(g, osl, Expr::At(v, pn, po, ps, pe))
+    ) -> NeedResolve(s, v));
+    let gamma_out<g, idx, arm, def, key, rsl, ysl, v, pn, po, ps, pe>: Rule((
+        ArmSlot(g, idx, arm, def, key), GraphNeededResult(g, rsl),
+        Binding(arm, "exit", rsl, ysl), Yield(arm, ysl, Expr::At(v, pn, po, ps, pe))
+    ) -> NeedResolve(Scope::RegionPart(arm, "yield"), v));
+    let theta_in<t, s, blk, p, g, sel, body, pred, pol, port, osl, v, pn, po, ps, pe>: Rule((
+        CtrlSite(t, s, blk, p), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        GraphNeededPort(body, port), Binding(body, "entry", port, osl),
+        Operand(t, osl, Expr::At(v, pn, po, ps, pe))
+    ) -> NeedResolve(s, v));
+    let theta_pred<t, g, sel, body, pred, pol, v, pn, po, ps, pe>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        Yield(body, pred, Expr::At(v, pn, po, ps, pe))
+    ) -> NeedResolve(Scope::RegionPart(body, "head"), v));
+    let theta_live_fb<t, g, sel, body, pred, pol, v>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        GraphLiveInState(body, "feedback", v)
+    ) -> (
+        NeedResolve(Scope::RegionPart(body, "head"), v),
+        NeedResolve(Scope::CacheMiss(t), v)
+    ));
+    let theta_live_ex<t, g, sel, body, pred, pol, v>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        GraphLiveInState(body, "exit", v)
+    ) -> NeedResolve(Scope::RegionPart(body, "head"), v));
+    let theta_fb_yield<t, g, sel, body, pred, pol, port, ysl, v, pn, po, ps, pe>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        GraphNeededPort(body, port), Binding(body, "feedback", port, ysl),
+        Yield(body, ysl, Expr::At(v, pn, po, ps, pe))
+    ) -> (
+        NeedResolve(Scope::RegionPart(body, "head"), v),
+        NeedResolve(Scope::RegionPart(body, "feedback"), v),
+        NeedResolve(Scope::CacheBody(t), v)
+    ));
+    let theta_ex_yield<t, g, sel, body, pred, pol, rsl, ysl, v, pn, po, ps, pe>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        GraphNeededResult(t, rsl), Binding(body, "exit", rsl, ysl),
+        Yield(body, ysl, Expr::At(v, pn, po, ps, pe))
+    ) -> (
+        NeedResolve(Scope::RegionPart(body, "head"), v),
+        NeedResolve(Scope::RegionPart(body, "exit"), v)
+    ));
+    let cache_miss_res<t, p_idx, res_val, res_ty>: Rule(
+        CapPayloadSlot(t, p_idx, res_val, res_ty) -> NeedResolve(Scope::CacheMiss(t), res_val)
+    );
+    let fn_ret<f, r, en, sl, v, pn, po, ps, pe>: Rule((
+        ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
+        Yield(r, sl, Expr::At(v, pn, po, ps, pe))
+    ) -> NeedResolve(Scope::RegionPart(r, "yield"), v));
+    Schedule::Once(List(
+        gamma_sel, gamma_in, gamma_out, theta_in, theta_pred,
+        theta_live_fb, theta_live_ex, theta_fb_yield, theta_ex_yield, cache_miss_res, fn_ret
+    ))
+};
+
+let phase_resolve = {
+    let remapped<s, v, m>: Rule((NeedResolve(s, v), ActiveRemap(s, v, m)) -> Resolved(s, v, m));
+    let identity<s, v>: Rule((NeedResolve(s, v), !HasActiveRemap(s, v)) -> Resolved(s, v, v));
+    let stage_op_rw<op, s, home, fbody, reader, slot, v, pn, po, ps, pe, m>: Rule((
+        OpScope(op, s, home), RecoveryRegion(home, fbody),
+        ReaderAt(reader, home, op),
+        Operand(reader, slot, Expr::At(v, pn, po, ps, pe)),
+        ActiveRemap(s, v, m)
+    ) -> OpOperandRewrite(reader, slot, m, fbody));
+    let stage_yield_rw<op, s, home, fbody, reader, sub, mode, rsl, en, slot, v, pn, po, ps, pe, m>: Rule((
+        OpScope(op, s, home), RecoveryRegion(home, fbody),
+        ReaderAt(reader, home, op),
+        Region(sub, mode, OptOp::Some(reader), rsl, en),
+        Yield(sub, slot, Expr::At(v, pn, po, ps, pe)),
+        ActiveRemap(s, v, m)
+    ) -> YieldRewrite(sub, slot, m, fbody));
+    Schedule::Once(List(remapped, identity, stage_op_rw, stage_yield_rw))
+};
+
+// ── Phase 4: Direct live IR mutation ─────────────────────────────────────────
+
+let phase_emit_block_args = {
+    // Graph function body keeps all its original ports in their original slots
+    let fn_ports<f, r, en, blk, slot, v, ty, decl>: Rule((
+        ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
+        ScopeEntryBlock(Scope::RegionPart(r, "yield"), blk),
+        Value(Def::RegionPort(r), slot, ValueSpec::Of(v, ty, decl))
+    ) -> Value(Def::BlockArg(blk), slot, ValueSpec::Of(v, ty, ty)));
+
+    // Gamma arms adopt their needed ports
+    let arm_ports<g, idx, arm, def, key, blk, pset, slot, v, ty, decl>: Rule((
+        ArmSlot(g, idx, arm, def, key),
+        ScopeEntryBlock(Scope::RegionPart(arm, "yield"), blk),
+        NeededPortSet(arm, pset),
+        GraphNeededPort(arm, slot),
+        Value(Def::RegionPort(arm), slot, ValueSpec::Of(v, ty, decl))
+    ) -> Value(Def::BlockArg(blk), set_index(pset, slot), ValueSpec::Of(v, ty, ty)));
+
+    // Theta header: optional cache flag & payloads, then needed ports
+    let theta_hdr_flag<t, g, sel, body, pred, pol, blk, i1>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t),
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), blk),
+        I1Type(i1)
+    ) -> Value(Def::BlockArg(blk), 0, ValueSpec::Of(DestrVal(ValueKey::CacheFlagArg(t)), i1, i1)));
+
+    let theta_hdr_payload<t, g, sel, body, pred, pol, blk, p_idx, res_val, res_ty>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), blk),
+        CapPayloadSlot(t, p_idx, res_val, res_ty)
+    ) -> Value(Def::BlockArg(blk), 1 + p_idx, ValueSpec::Of(DestrVal(ValueKey::CachePayloadHdr(t, res_val)), res_ty, res_ty)));
+
+    let theta_hdr_port<t, g, sel, body, pred, pol, blk, off, pset, slot, v, ty, decl>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), blk),
+        CapHeaderOffset(t, off),
+        NeededPortSet(body, pset),
+        GraphNeededPort(body, slot),
+        Value(Def::RegionPort(body), slot, ValueSpec::Of(v, ty, decl))
+    ) -> Value(Def::BlockArg(blk), off + set_index(pset, slot), ValueSpec::Of(v, ty, ty)));
+
+    // Split feedback / exit / cache check / cache miss / cache body block args
+    let fb_state<t, g, sel, body, pred, pol, blk, lset, v, vdef, vsl, ty, decl>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t),
+        ScopeEntryBlock(Scope::RegionPart(body, "feedback"), blk),
+        LiveInStateSet(body, "feedback", lset),
+        GraphLiveInState(body, "feedback", v),
+        Value(vdef, vsl, ValueSpec::Of(v, ty, decl))
+    ) -> Value(Def::BlockArg(blk), set_index(lset, v), ValueSpec::Of(DestrVal(ValueKey::StateArg(blk, v)), ty, ty)));
+
+    let ex_state<t, g, sel, body, pred, pol, blk, lset, v, vdef, vsl, ty, decl>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        ScopeEntryBlock(Scope::RegionPart(body, "exit"), blk),
+        LiveInStateSet(body, "exit", lset),
+        GraphLiveInState(body, "exit", v),
+        Value(vdef, vsl, ValueSpec::Of(v, ty, decl))
+    ) -> Value(Def::BlockArg(blk), set_index(lset, v), ValueSpec::Of(DestrVal(ValueKey::StateArg(blk, v)), ty, ty)));
+
+    let check_state<t, g, sel, body, pred, pol, lset, v, vdef, vsl, ty, decl>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t),
+        LiveInStateSet(body, "feedback", lset),
+        GraphLiveInState(body, "feedback", v),
+        Value(vdef, vsl, ValueSpec::Of(v, ty, decl))
+    ) -> Value(
+        Def::BlockArg(DestrBlock(BlockKey::CacheCheck(t))),
+        set_index(lset, v),
+        ValueSpec::Of(DestrVal(ValueKey::StateArg(DestrBlock(BlockKey::CacheCheck(t)), v)), ty, ty)
+    ));
+
+    let miss_state<t, g, sel, body, pred, pol, blk, lset, v, vdef, vsl, ty, decl>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t),
+        ScopeEntryBlock(Scope::CacheMiss(t), blk),
+        LiveInStateSet(body, "feedback", lset),
+        GraphLiveInState(body, "feedback", v),
+        Value(vdef, vsl, ValueSpec::Of(v, ty, decl))
+    ) -> Value(Def::BlockArg(blk), set_index(lset, v), ValueSpec::Of(DestrVal(ValueKey::StateArg(blk, v)), ty, ty)));
+
+    let cache_body_payload<t, blk, p_idx, res_val, res_ty>: Rule((
+        ScopeEntryBlock(Scope::CacheBody(t), blk),
+        CapPayloadSlot(t, p_idx, res_val, res_ty)
+    ) -> Value(Def::BlockArg(blk), p_idx, ValueSpec::Of(DestrVal(ValueKey::CachePayloadBody(t, res_val)), res_ty, res_ty)));
+
+    let cache_body_state<t, g, sel, body, pred, pol, blk, p_cnt, lset, v, vdef, vsl, ty, decl>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        ScopeEntryBlock(Scope::CacheBody(t), blk),
+        CapPayloadCount(t, p_cnt),
+        LiveInStateSet(body, "feedback", lset),
+        GraphLiveInState(body, "feedback", v),
+        Value(vdef, vsl, ValueSpec::Of(v, ty, decl))
+    ) -> Value(Def::BlockArg(blk), p_cnt + set_index(lset, v), ValueSpec::Of(DestrVal(ValueKey::StateArg(blk, v)), ty, ty)));
+
+    // Control join blocks adopt the control op's used results (preserving SSA ValueIds!)
+    let ctrl_res<op, jblk, rset, slot, v, ty, decl>: Rule((
+        JoinBlock(op, jblk),
+        NeededResSet(op, rset),
+        GraphNeededResult(op, slot),
+        Value(Def::Result(op), slot, ValueSpec::Of(v, ty, decl))
+    ) -> Value(Def::BlockArg(jblk), set_index(rset, slot), ValueSpec::Of(v, ty, ty)));
+
+    Schedule::Once(List(
+        fn_ports, arm_ports, theta_hdr_flag, theta_hdr_payload, theta_hdr_port,
+        fb_state, ex_state, check_state, miss_state, cache_body_payload, cache_body_state, ctrl_res
+    ))
+};
+
+let phase_emit_ops_and_terms = {
+    // 1. Move scheduled non-control graph ops into blocks
+    let move_graph_op<op, blk, pos, home, k, opos, odisp, oloc>: Rule((
+        OpPlace(op, blk, pos), OpHome(op, home),
+        Operation(op, k, Place::InGraph(home), opos, odisp, oloc)
+    ) -> (
+        delete(Operation(op, k, Place::InGraph(home), opos, odisp, oloc)),
+        Operation(op, k, Place::InBlock(blk), pos, -1, oloc)
+    ));
+
+    // 2. Move trailing CFG ops after inline control ops into join blocks
+    let move_cfg_tail<op, src_blk, src_pos, jblk, new_pos, k, d, l>: Rule((
+        MoveCfgOp(op, src_blk, src_pos, jblk, new_pos),
+        Operation(op, k, Place::InBlock(src_blk), src_pos, d, l)
+    ) -> (
+        delete(Operation(op, k, Place::InBlock(src_blk), src_pos, d, l)),
+        Operation(op, k, Place::InBlock(jblk), new_pos, -1, l)
+    ));
+
+    // 3. Gamma cfg.switch + successor edges + arm entry args + cases attr
+    let gamma_switch<g, s, src_blk, src_pos, fbody, sel, th, b, pred, pol, sv, pn, po, ps, pe, rsv>: Rule((
+        CtrlSite(g, s, src_blk, src_pos), CtrlFuncBody(g, fbody),
+        Control(g, true, sel, th, b, pred, pol),
+        Operand(g, sel, Expr::At(sv, pn, po, ps, pe)),
+        Resolved(s, sv, rsv)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(src_blk)), dialects::cfg::r#switch.kind, Place::InBlock(src_blk),
+            src_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Operand(DestrOp(OpKey::Term(src_blk)), 0, Expr::At(rsv, Node::Anchor(rsv), vec_empty(), fbody, int_lit(0)))
+    ));
+
+    let gamma_cases<g, s, src_blk, src_pos, h>: Rule((
+        CtrlSite(g, s, src_blk, src_pos),
+        Attribute(AttrOwner::Op(g), "cases", h)
+    ) -> Attribute(AttrOwner::Op(DestrOp(OpKey::Term(src_blk))), "cases", h));
+
+    let gamma_edge<g, s, src_blk, src_pos, idx, arm, def, key, arm_blk>: Rule((
+        CtrlSite(g, s, src_blk, src_pos),
+        ArmSlot(g, idx, arm, def, key),
+        ScopeEntryBlock(Scope::RegionPart(arm, "yield"), arm_blk)
+    ) -> Successor(DestrOp(OpKey::Term(src_blk)), idx, arm_blk));
+
+    let gamma_edge_arg<g, s, src_blk, src_pos, fbody, idx, arm, def, key, off, pset, port, osl, v, pn, po, ps, pe, rv>: Rule((
+        CtrlSite(g, s, src_blk, src_pos), CtrlFuncBody(g, fbody),
+        ArmSlot(g, idx, arm, def, key),
+        ArmArgPrefix(g, idx, off),
+        NeededPortSet(arm, pset),
+        GraphNeededPort(arm, port),
+        Binding(arm, "entry", port, osl),
+        Operand(g, osl, Expr::At(v, pn, po, ps, pe)),
+        Resolved(s, v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(src_blk)), off + set_index(pset, port),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(src_blk)), idx, set_index(pset, port), off + set_index(pset, port))
+    ));
+
+    let arm_end_br<g, idx, arm, def, key, end_blk, end_pos, jblk>: Rule((
+        ArmSlot(g, idx, arm, def, key),
+        SegmentEndBlock(Scope::RegionPart(arm, "yield"), end_blk, end_pos),
+        JoinBlock(g, jblk)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(end_blk)), dialects::cfg::br.kind, Place::InBlock(end_blk),
+            end_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Successor(DestrOp(OpKey::Term(end_blk)), 0, jblk)
+    ));
+
+    let arm_end_arg<g, fbody, idx, arm, def, key, end_blk, end_pos, rset, rsl, ysl, v, pn, po, ps, pe, rv>: Rule((
+        ArmSlot(g, idx, arm, def, key), CtrlFuncBody(g, fbody),
+        SegmentEndBlock(Scope::RegionPart(arm, "yield"), end_blk, end_pos),
+        NeededResSet(g, rset), GraphNeededResult(g, rsl),
+        Binding(arm, "exit", rsl, ysl),
+        Yield(arm, ysl, Expr::At(v, pn, po, ps, pe)),
+        Resolved(Scope::RegionPart(arm, "yield"), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(end_blk)), set_index(rset, rsl),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(end_blk)), 0, set_index(rset, rsl), set_index(rset, rsl))
+    ));
+
+    // 4. Theta entry constants (if cached) & cfg.br -> header
+    let theta_entry_uncached<t, s, src_blk, src_pos, g, sel, body, pred, pol, hdr_blk>: Rule((
+        CtrlSite(t, s, src_blk, src_pos),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t),
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), hdr_blk)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(src_blk)), dialects::cfg::br.kind, Place::InBlock(src_blk),
+            src_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Successor(DestrOp(OpKey::Term(src_blk)), 0, hdr_blk)
+    ));
+
+    let theta_entry_cached<t, s, src_blk, src_pos, fbody, g, sel, body, pred, pol, hdr_blk, p_cnt, i1>: Rule((
+        CtrlSite(t, s, src_blk, src_pos), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t), CapPayloadCount(t, p_cnt), I1Type(i1),
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), hdr_blk)
+    ) -> (
+        Operation(DestrOp(OpKey::CacheFlagZero(t)), dialects::builtin::constant.kind, Place::InBlock(src_blk),
+            src_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Attribute(AttrOwner::Op(DestrOp(OpKey::CacheFlagZero(t))), "value", int_attribute(1, 0)),
+        Value(Def::Result(DestrOp(OpKey::CacheFlagZero(t))), 0, ValueSpec::Of(DestrVal(ValueKey::CacheFlagZero(t)), i1, i1)),
+
+        Operation(DestrOp(OpKey::CacheFlagOne(t)), dialects::builtin::constant.kind, Place::InBlock(src_blk),
+            src_pos + 1 + p_cnt, -1, pair_of(int_lit(-1), vec_empty())),
+        Attribute(AttrOwner::Op(DestrOp(OpKey::CacheFlagOne(t))), "value", int_attribute(1, 1)),
+        Value(Def::Result(DestrOp(OpKey::CacheFlagOne(t))), 0, ValueSpec::Of(DestrVal(ValueKey::CacheFlagOne(t)), i1, i1)),
+
+        Operation(DestrOp(OpKey::Term(src_blk)), dialects::cfg::br.kind, Place::InBlock(src_blk),
+            src_pos + 2 + p_cnt, -1, pair_of(int_lit(-1), vec_empty())),
+        Successor(DestrOp(OpKey::Term(src_blk)), 0, hdr_blk),
+        Operand(DestrOp(OpKey::Term(src_blk)), 0,
+            Expr::At(DestrVal(ValueKey::CacheFlagZero(t)), Node::Anchor(DestrVal(ValueKey::CacheFlagZero(t))), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(src_blk)), 0, 0, 0)
+    ));
+
+    let theta_entry_payload_zero<t, s, src_blk, src_pos, fbody, p_idx, res_val, res_ty, ctor, args>: Rule((
+        CtrlSite(t, s, src_blk, src_pos), CtrlFuncBody(t, fbody),
+        CapPayloadSlot(t, p_idx, res_val, res_ty),
+        TypeTerm(res_ty, ctor, args)
+    ) -> (
+        Operation(DestrOp(OpKey::CachePayloadZero(t, res_val)), dialects::builtin::constant.kind, Place::InBlock(src_blk),
+            src_pos + 1 + p_idx, -1, pair_of(int_lit(-1), vec_empty())),
+        Attribute(AttrOwner::Op(DestrOp(OpKey::CachePayloadZero(t, res_val))), "value", int_attribute(integer_width(args), 0)),
+        Value(Def::Result(DestrOp(OpKey::CachePayloadZero(t, res_val))), 0,
+            ValueSpec::Of(DestrVal(ValueKey::CachePayloadZero(t, res_val)), res_ty, res_ty)),
+        Operand(DestrOp(OpKey::Term(src_blk)), 1 + p_idx,
+            Expr::At(DestrVal(ValueKey::CachePayloadZero(t, res_val)), Node::Anchor(DestrVal(ValueKey::CachePayloadZero(t, res_val))), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(src_blk)), 0, 1 + p_idx, 1 + p_idx)
+    ));
+
+    let theta_entry_port_arg<t, s, src_blk, src_pos, fbody, g, sel, body, pred, pol, off, pset, port, osl, v, pn, po, ps, pe, rv>: Rule((
+        CtrlSite(t, s, src_blk, src_pos), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        CapHeaderOffset(t, off),
+        NeededPortSet(body, pset),
+        GraphNeededPort(body, port),
+        Binding(body, "entry", port, osl),
+        Operand(t, osl, Expr::At(v, pn, po, ps, pe)),
+        Resolved(s, v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(src_blk)), off + set_index(pset, port),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(src_blk)), 0, off + set_index(pset, port), off + set_index(pset, port))
+    ));
+
+    // 5. Theta header end cfg.cond_br
+    let theta_cond<t, fbody, g, sel, body, pred, pol, end_blk, end_pos, pv, pn, po, ps, pe, rpv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        Yield(body, pred, Expr::At(pv, pn, po, ps, pe)),
+        Resolved(Scope::RegionPart(body, "head"), pv, rpv)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(end_blk)), dialects::cfg::cond_br.kind, Place::InBlock(end_blk),
+            end_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Operand(DestrOp(OpKey::Term(end_blk)), 0,
+            Expr::At(rpv, Node::Anchor(rpv), vec_empty(), fbody, int_lit(0)))
+    ));
+
+    // True edge: cached -> CacheCheck
+    let theta_true_cached<t, g, sel, body, pred, pol, end_blk, end_pos>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos)
+    ) -> Successor(DestrOp(OpKey::Term(end_blk)), 0, DestrBlock(BlockKey::CacheCheck(t))));
+
+    let theta_true_cached_arg<t, fbody, g, sel, body, pred, pol, end_blk, end_pos, lset, v, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        LiveInStateSet(body, "feedback", lset),
+        GraphLiveInState(body, "feedback", v),
+        Resolved(Scope::RegionPart(body, "head"), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(end_blk)), 1 + set_index(lset, v),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(end_blk)), 0, set_index(lset, v), 1 + set_index(lset, v))
+    ));
+
+    // True edge: uncached with feedback block
+    let theta_true_fb<t, g, sel, body, pred, pol, end_blk, end_pos, fb_blk>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        ScopeEntryBlock(Scope::RegionPart(body, "feedback"), fb_blk)
+    ) -> Successor(DestrOp(OpKey::Term(end_blk)), 0, fb_blk));
+
+    let theta_true_fb_arg<t, fbody, g, sel, body, pred, pol, end_blk, end_pos, fb_blk, lset, v, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        ScopeEntryBlock(Scope::RegionPart(body, "feedback"), fb_blk),
+        LiveInStateSet(body, "feedback", lset),
+        GraphLiveInState(body, "feedback", v),
+        Resolved(Scope::RegionPart(body, "head"), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(end_blk)), 1 + set_index(lset, v),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(end_blk)), 0, set_index(lset, v), 1 + set_index(lset, v))
+    ));
+
+    // True edge: uncached with empty feedback -> direct backedge to header
+    let theta_true_direct<t, g, sel, body, pred, pol, end_blk, end_pos, hdr_blk>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t), !HasFeedbackBody(t, body),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), hdr_blk)
+    ) -> Successor(DestrOp(OpKey::Term(end_blk)), 0, hdr_blk));
+
+    let theta_true_direct_arg<t, fbody, g, sel, body, pred, pol, end_blk, end_pos, pset, port, ysl, v, pn, po, ps, pe, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t), !HasFeedbackBody(t, body),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        NeededPortSet(body, pset), GraphNeededPort(body, port),
+        Binding(body, "feedback", port, ysl),
+        Yield(body, ysl, Expr::At(v, pn, po, ps, pe)),
+        Resolved(Scope::RegionPart(body, "head"), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(end_blk)), 1 + set_index(pset, port),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(end_blk)), 0, set_index(pset, port), 1 + set_index(pset, port))
+    ));
+
+    // False edge: split exit block vs direct to join
+    let theta_false_split<t, g, sel, body, pred, pol, end_blk, end_pos, ex_blk>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        ScopeEntryBlock(Scope::RegionPart(body, "exit"), ex_blk)
+    ) -> Successor(DestrOp(OpKey::Term(end_blk)), 1, ex_blk));
+
+    let theta_false_split_arg<t, fbody, g, sel, body, pred, pol, end_blk, end_pos, ex_blk, t_cnt, lset, v, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        ScopeEntryBlock(Scope::RegionPart(body, "exit"), ex_blk),
+        ThetaTrueArgCount(t, t_cnt),
+        LiveInStateSet(body, "exit", lset),
+        GraphLiveInState(body, "exit", v),
+        Resolved(Scope::RegionPart(body, "head"), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(end_blk)), 1 + t_cnt + set_index(lset, v),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(end_blk)), 1, set_index(lset, v), 1 + t_cnt + set_index(lset, v))
+    ));
+
+    let theta_false_direct<t, g, sel, body, pred, pol, end_blk, end_pos, jblk>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasExitBody(body),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        JoinBlock(t, jblk)
+    ) -> Successor(DestrOp(OpKey::Term(end_blk)), 1, jblk));
+
+    let theta_false_direct_arg<t, fbody, g, sel, body, pred, pol, end_blk, end_pos, t_cnt, rset, rsl, ysl, v, pn, po, ps, pe, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasExitBody(body),
+        SegmentEndBlock(Scope::RegionPart(body, "head"), end_blk, end_pos),
+        ThetaTrueArgCount(t, t_cnt),
+        NeededResSet(t, rset), GraphNeededResult(t, rsl),
+        Binding(body, "exit", rsl, ysl),
+        Yield(body, ysl, Expr::At(v, pn, po, ps, pe)),
+        Resolved(Scope::RegionPart(body, "head"), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(end_blk)), 1 + t_cnt + set_index(rset, rsl),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(end_blk)), 1, set_index(rset, rsl), 1 + t_cnt + set_index(rset, rsl))
+    ));
+
+    // 6. Uncached feedback end -> header
+    let theta_fb_end_br<t, g, sel, body, pred, pol, fb_end, fb_pos, hdr_blk>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t),
+        SegmentEndBlock(Scope::RegionPart(body, "feedback"), fb_end, fb_pos),
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), hdr_blk)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(fb_end)), dialects::cfg::br.kind, Place::InBlock(fb_end),
+            fb_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Successor(DestrOp(OpKey::Term(fb_end)), 0, hdr_blk)
+    ));
+
+    let theta_fb_end_arg<t, fbody, g, sel, body, pred, pol, fb_end, fb_pos, pset, port, ysl, v, pn, po, ps, pe, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        !HasCache(t),
+        SegmentEndBlock(Scope::RegionPart(body, "feedback"), fb_end, fb_pos),
+        NeededPortSet(body, pset), GraphNeededPort(body, port),
+        Binding(body, "feedback", port, ysl),
+        Yield(body, ysl, Expr::At(v, pn, po, ps, pe)),
+        Resolved(Scope::RegionPart(body, "feedback"), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(fb_end)), set_index(pset, port),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(fb_end)), 0, set_index(pset, port), set_index(pset, port))
+    ));
+
+    // 7. Cached feedback: CacheCheck cond_br, CacheMiss br, CacheBody br
+    let cache_check_cond<t, fbody, miss_blk, body_blk>: Rule((
+        HasCache(t), CtrlFuncBody(t, fbody),
+        ScopeEntryBlock(Scope::CacheMiss(t), miss_blk),
+        ScopeEntryBlock(Scope::CacheBody(t), body_blk)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), dialects::cfg::cond_br.kind,
+            Place::InBlock(DestrBlock(BlockKey::CacheCheck(t))), 0, -1, pair_of(int_lit(-1), vec_empty())),
+        Operand(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 0,
+            Expr::At(DestrVal(ValueKey::CacheFlagArg(t)), Node::Anchor(DestrVal(ValueKey::CacheFlagArg(t))), vec_empty(), fbody, int_lit(0))),
+        Successor(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 0, body_blk),
+        Successor(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 1, miss_blk)
+    ));
+
+    let cache_check_hit_payload<t, fbody, p_idx, res_val, res_ty>: Rule((
+        CtrlFuncBody(t, fbody),
+        CapPayloadSlot(t, p_idx, res_val, res_ty)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 1 + p_idx,
+            Expr::At(DestrVal(ValueKey::CachePayloadHdr(t, res_val)), Node::Anchor(DestrVal(ValueKey::CachePayloadHdr(t, res_val))), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 0, p_idx, 1 + p_idx)
+    ));
+
+    let cache_check_state_args<t, fbody, g, sel, body, pred, pol, p_cnt, l_cnt, lset, v>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t), CapPayloadCount(t, p_cnt),
+        LiveInStateCount(body, "feedback", l_cnt),
+        LiveInStateSet(body, "feedback", lset),
+        GraphLiveInState(body, "feedback", v)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 1 + p_cnt + set_index(lset, v),
+            Expr::At(DestrVal(ValueKey::StateArg(DestrBlock(BlockKey::CacheCheck(t)), v)),
+                Node::Anchor(DestrVal(ValueKey::StateArg(DestrBlock(BlockKey::CacheCheck(t)), v))), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 0, p_cnt + set_index(lset, v), 1 + p_cnt + set_index(lset, v)),
+        Operand(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 1 + p_cnt + l_cnt + set_index(lset, v),
+            Expr::At(DestrVal(ValueKey::StateArg(DestrBlock(BlockKey::CacheCheck(t)), v)),
+                Node::Anchor(DestrVal(ValueKey::StateArg(DestrBlock(BlockKey::CacheCheck(t)), v))), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(DestrBlock(BlockKey::CacheCheck(t)))), 1, set_index(lset, v), 1 + p_cnt + l_cnt + set_index(lset, v))
+    ));
+
+    let cache_miss_br<t, miss_end, miss_pos, body_blk>: Rule((
+        HasCache(t),
+        SegmentEndBlock(Scope::CacheMiss(t), miss_end, miss_pos),
+        ScopeEntryBlock(Scope::CacheBody(t), body_blk)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(miss_end)), dialects::cfg::br.kind, Place::InBlock(miss_end),
+            miss_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Successor(DestrOp(OpKey::Term(miss_end)), 0, body_blk)
+    ));
+
+    let cache_miss_payload_arg<t, fbody, miss_end, miss_pos, p_idx, res_val, res_ty, rv>: Rule((
+        CtrlFuncBody(t, fbody),
+        SegmentEndBlock(Scope::CacheMiss(t), miss_end, miss_pos),
+        CapPayloadSlot(t, p_idx, res_val, res_ty),
+        Resolved(Scope::CacheMiss(t), res_val, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(miss_end)), p_idx,
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(miss_end)), 0, p_idx, p_idx)
+    ));
+
+    let cache_miss_state_arg<t, fbody, g, sel, body, pred, pol, miss_end, miss_pos, p_cnt, lset, v, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t), CapPayloadCount(t, p_cnt),
+        SegmentEndBlock(Scope::CacheMiss(t), miss_end, miss_pos),
+        LiveInStateSet(body, "feedback", lset),
+        GraphLiveInState(body, "feedback", v),
+        Resolved(Scope::CacheMiss(t), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(miss_end)), p_cnt + set_index(lset, v),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(miss_end)), 0, p_cnt + set_index(lset, v), p_cnt + set_index(lset, v))
+    ));
+
+    let cache_body_br<t, fbody, g, sel, body, pred, pol, body_end, body_pos, hdr_blk>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t),
+        SegmentEndBlock(Scope::CacheBody(t), body_end, body_pos),
+        ScopeEntryBlock(Scope::RegionPart(body, "head"), hdr_blk)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(body_end)), dialects::cfg::br.kind, Place::InBlock(body_end),
+            body_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Successor(DestrOp(OpKey::Term(body_end)), 0, hdr_blk),
+        Operand(DestrOp(OpKey::Term(body_end)), 0,
+            Expr::At(DestrVal(ValueKey::CacheFlagOne(t)), Node::Anchor(DestrVal(ValueKey::CacheFlagOne(t))), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(body_end)), 0, 0, 0)
+    ));
+
+    let cache_body_payload_arg<t, fbody, body_end, body_pos, p_idx, res_val, res_ty>: Rule((
+        CtrlFuncBody(t, fbody),
+        SegmentEndBlock(Scope::CacheBody(t), body_end, body_pos),
+        CapPayloadSlot(t, p_idx, res_val, res_ty)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(body_end)), 1 + p_idx,
+            Expr::At(DestrVal(ValueKey::CachePayloadBody(t, res_val)), Node::Anchor(DestrVal(ValueKey::CachePayloadBody(t, res_val))), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(body_end)), 0, 1 + p_idx, 1 + p_idx)
+    ));
+
+    let cache_body_port_arg<t, fbody, g, sel, body, pred, pol, body_end, body_pos, off, pset, port, ysl, v, pn, po, ps, pe, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        HasCache(t), CapHeaderOffset(t, off),
+        SegmentEndBlock(Scope::CacheBody(t), body_end, body_pos),
+        NeededPortSet(body, pset), GraphNeededPort(body, port),
+        Binding(body, "feedback", port, ysl),
+        Yield(body, ysl, Expr::At(v, pn, po, ps, pe)),
+        Resolved(Scope::CacheBody(t), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(body_end)), off + set_index(pset, port),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(body_end)), 0, off + set_index(pset, port), off + set_index(pset, port))
+    ));
+
+    // 8. Theta exit end -> join
+    let theta_ex_end_br<t, g, sel, body, pred, pol, ex_end, ex_pos, jblk>: Rule((
+        GraphActiveControl(t), Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        SegmentEndBlock(Scope::RegionPart(body, "exit"), ex_end, ex_pos),
+        JoinBlock(t, jblk)
+    ) -> (
+        Operation(DestrOp(OpKey::Term(ex_end)), dialects::cfg::br.kind, Place::InBlock(ex_end),
+            ex_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Successor(DestrOp(OpKey::Term(ex_end)), 0, jblk)
+    ));
+
+    let theta_ex_end_arg<t, fbody, g, sel, body, pred, pol, ex_end, ex_pos, rset, rsl, ysl, v, pn, po, ps, pe, rv>: Rule((
+        GraphActiveControl(t), CtrlFuncBody(t, fbody),
+        Control(t, g, sel, true, OptRegion::Some(body), pred, pol),
+        SegmentEndBlock(Scope::RegionPart(body, "exit"), ex_end, ex_pos),
+        NeededResSet(t, rset), GraphNeededResult(t, rsl),
+        Binding(body, "exit", rsl, ysl),
+        Yield(body, ysl, Expr::At(v, pn, po, ps, pe)),
+        Resolved(Scope::RegionPart(body, "exit"), v, rv)
+    ) -> (
+        Operand(DestrOp(OpKey::Term(ex_end)), set_index(rset, rsl),
+            Expr::At(rv, Node::Anchor(rv), vec_empty(), fbody, int_lit(0))),
+        SuccessorArgument(DestrOp(OpKey::Term(ex_end)), 0, set_index(rset, rsl), set_index(rset, rsl))
+    ));
+
+    // 9. Flip graph function body to CFG and emit func.return
+    let flip_fn<f, r, en, entry_blk, end_blk, end_pos, vcnt, scnt>: Rule((
+        ActiveFunc(f, r),
+        Region(r, "graph", OptOp::Some(f), 0, en),
+        ScopeEntryBlock(Scope::RegionPart(r, "yield"), entry_blk),
+        SegmentEndBlock(Scope::RegionPart(r, "yield"), end_blk, end_pos),
+        FuncRetValCount(r, vcnt),
+        FuncRetStateCount(r, scnt)
+    ) -> (
+        delete(Region(r, "graph", OptOp::Some(f), 0, en)),
+        Region(r, "cfg", OptOp::Some(f), 0, OptBlock::Some(entry_blk)),
+        Operation(DestrOp(OpKey::Term(end_blk)), dialects::func::r#return.kind, Place::InBlock(end_blk),
+            end_pos, -1, pair_of(int_lit(-1), vec_empty())),
+        Attribute(AttrOwner::Op(DestrOp(OpKey::Term(end_blk))), "operand_segment_sizes", segments_2(vcnt, scnt))
+    ));
+
+    let fn_ret_val_arg<f, r, en, end_blk, end_pos, vset, sl, v, ty, def, vsl, decl, pn, po, ps, pe, rv>: Rule((
+        ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
+        SegmentEndBlock(Scope::RegionPart(r, "yield"), end_blk, end_pos),
+        FuncRetValSet(r, vset),
+        Yield(r, sl, Expr::At(v, pn, po, ps, pe)),
+        Value(def, vsl, ValueSpec::Of(v, ty, decl)),
+        !StateTypeId(ty),
+        Resolved(Scope::RegionPart(r, "yield"), v, rv)
+    ) -> Operand(DestrOp(OpKey::Term(end_blk)), set_index(vset, sl),
+        Expr::At(rv, Node::Anchor(rv), vec_empty(), r, int_lit(0))));
+
+    let fn_ret_state_arg<f, r, en, end_blk, end_pos, vcnt, sset, sl, v, ty, def, vsl, decl, pn, po, ps, pe, rv>: Rule((
+        ActiveFunc(f, r), Region(r, "graph", OptOp::Some(f), 0, en),
+        SegmentEndBlock(Scope::RegionPart(r, "yield"), end_blk, end_pos),
+        FuncRetValCount(r, vcnt),
+        FuncRetStateSet(r, sset),
+        Yield(r, sl, Expr::At(v, pn, po, ps, pe)),
+        Value(def, vsl, ValueSpec::Of(v, ty, decl)),
+        StateTypeId(ty),
+        Resolved(Scope::RegionPart(r, "yield"), v, rv)
+    ) -> Operand(DestrOp(OpKey::Term(end_blk)), vcnt + set_index(sset, sl),
+        Expr::At(rv, Node::Anchor(rv), vec_empty(), r, int_lit(0))));
+
+    Schedule::Once(List(
+        move_graph_op, move_cfg_tail,
+        gamma_switch, gamma_cases, gamma_edge, gamma_edge_arg, arm_end_br, arm_end_arg,
+        theta_entry_uncached, theta_entry_cached, theta_entry_payload_zero, theta_entry_port_arg,
+        theta_cond, theta_true_cached, theta_true_cached_arg,
+        theta_true_fb, theta_true_fb_arg, theta_true_direct, theta_true_direct_arg,
+        theta_false_split, theta_false_split_arg, theta_false_direct, theta_false_direct_arg,
+        theta_fb_end_br, theta_fb_end_arg,
+        cache_check_cond, cache_check_hit_payload, cache_check_state_args,
+        cache_miss_br, cache_miss_payload_arg, cache_miss_state_arg,
+        cache_body_br, cache_body_payload_arg, cache_body_port_arg,
+        theta_ex_end_br, theta_ex_end_arg,
+        flip_fn, fn_ret_val_arg, fn_ret_state_arg
+    ))
+};
+
+let phase_delete_rewritten = {
+    let del_op_operand<op, slot, new_v, fbody>: Rule(
+        OpOperandRewrite(op, slot, new_v, fbody) -> delete(Operand(op, slot))
+    );
+    let del_yield<reg, slot, new_v, fbody>: Rule(
+        YieldRewrite(reg, slot, new_v, fbody) -> delete(Yield(reg, slot))
+    );
+    Schedule::Once(List(del_op_operand, del_yield))
+};
+
+let phase_insert_rewritten = {
+    let ins_op_operand<op, slot, new_v, fbody>: Rule(
+        OpOperandRewrite(op, slot, new_v, fbody) ->
+            Operand(op, slot, Expr::At(new_v, Node::Anchor(new_v), vec_empty(), fbody, int_lit(0)))
+    );
+    let ins_yield<reg, slot, new_v, fbody>: Rule(
+        YieldRewrite(reg, slot, new_v, fbody) ->
+            Yield(reg, slot, Expr::At(new_v, Node::Anchor(new_v), vec_empty(), fbody, int_lit(0)))
+    );
+    Schedule::Once(List(ins_op_operand, ins_yield))
+};
+
+let phase_cleanup = {
+    let del_ctrl_op<op, k, pl, pos, d, l>: Rule((
+        GraphActiveControl(op),
+        Operation(op, k, pl, pos, d, l)
+    ) -> delete(Operation(op, k, pl, pos, d, l)));
+    let del_ctrl_row<op, g, sel, th, b, pred, pol>: Rule((
+        GraphActiveControl(op),
+        Control(op, g, sel, th, b, pred, pol)
+    ) -> delete(Control(op, g, sel, th, b, pred, pol)));
+    let del_ctrl_arm<op, def, key, arm>: Rule((
+        GraphActiveControl(op), Arm(op, def, key, arm)
+    ) -> delete(Arm(op, def, key)));
+    let del_ctrl_operand<op, slot, expr>: Rule((
+        GraphActiveControl(op), Operand(op, slot, expr)
+    ) -> delete(Operand(op, slot)));
+    let del_ctrl_attr<op, name, h>: Rule((
+        GraphActiveControl(op), Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_ctrl_res<op, slot, spec>: Rule((
+        GraphActiveControl(op), Value(Def::Result(op), slot, spec)
+    ) -> delete(Value(Def::Result(op), slot)));
+    let del_ctrl_region<op, r, mode, sl, en>: Rule((
+        GraphActiveControl(op), Region(r, mode, OptOp::Some(op), sl, en)
+    ) -> delete(Region(r, mode, OptOp::Some(op), sl, en)));
+    let del_dead_graph_op<r, fbody, op, k, pos, d, l>: Rule((
+        RecoveryRegion(r, fbody),
+        Operation(op, k, Place::InGraph(r), pos, d, l)
+    ) -> delete(Operation(op, k, Place::InGraph(r), pos, d, l)));
+    let del_dead_graph_ctrl<r, fbody, op, k, pos, d, l, g, sel, th, b, pred, pol>: Rule((
+        RecoveryRegion(r, fbody),
+        Operation(op, k, Place::InGraph(r), pos, d, l),
+        Control(op, g, sel, th, b, pred, pol)
+    ) -> delete(Control(op, g, sel, th, b, pred, pol)));
+    let del_dead_graph_arm<r, fbody, op, k, pos, d, l, def, key, arm>: Rule((
+        RecoveryRegion(r, fbody),
+        Operation(op, k, Place::InGraph(r), pos, d, l),
+        Arm(op, def, key, arm)
+    ) -> delete(Arm(op, def, key)));
+    let del_dead_graph_reg<r, fbody, op, k, pos, d, l, cr, mode, sl, en>: Rule((
+        RecoveryRegion(r, fbody),
+        Operation(op, k, Place::InGraph(r), pos, d, l),
+        Region(cr, mode, OptOp::Some(op), sl, en)
+    ) -> delete(Region(cr, mode, OptOp::Some(op), sl, en)));
+    let del_dead_graph_operand<r, fbody, op, k, pos, d, l, slot, expr>: Rule((
+        RecoveryRegion(r, fbody),
+        Operation(op, k, Place::InGraph(r), pos, d, l),
+        Operand(op, slot, expr)
+    ) -> delete(Operand(op, slot)));
+    let del_dead_graph_attr<r, fbody, op, k, pos, d, l, name, h>: Rule((
+        RecoveryRegion(r, fbody),
+        Operation(op, k, Place::InGraph(r), pos, d, l),
+        Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_dead_graph_res<r, fbody, op, k, pos, d, l, slot, spec>: Rule((
+        RecoveryRegion(r, fbody),
+        Operation(op, k, Place::InGraph(r), pos, d, l),
+        Value(Def::Result(op), slot, spec)
+    ) -> delete(Value(Def::Result(op), slot)));
+    let del_region_port<r, fbody, slot, spec>: Rule((
+        RecoveryRegion(r, fbody),
+        Value(Def::RegionPort(r), slot, spec)
+    ) -> delete(Value(Def::RegionPort(r), slot)));
+    let del_region_yield<r, fbody, slot, expr>: Rule((
+        RecoveryRegion(r, fbody),
+        Yield(r, slot, expr)
+    ) -> delete(Yield(r, slot)));
+    let del_region_binding<r, fbody, role, from, to>: Rule((
+        RecoveryRegion(r, fbody),
+        Binding(r, role, from, to)
+    ) -> delete(Binding(r, role, from)));
+    Schedule::Once(List(
+        del_ctrl_op, del_ctrl_row, del_ctrl_arm, del_ctrl_operand, del_ctrl_attr, del_ctrl_res, del_ctrl_region,
+        del_dead_graph_op, del_dead_graph_ctrl, del_dead_graph_arm, del_dead_graph_reg,
+        del_dead_graph_operand, del_dead_graph_attr, del_dead_graph_res,
+        del_region_port, del_region_yield, del_region_binding
+    ))
+};
+
+// ── Public schedules ─────────────────────────────────────────────────────────
+
+pub let analyze = || -> Schedule {
+    Schedule::Seq(List(
+        Schedule::Saturate(readers),
+        Schedule::Saturate(dependencies),
+        Schedule::Saturate(cycles),
+        phase_target_scope,
+        phase_recovery_scope,
+        phase_dependency_paths,
+        phase_dependency_depth,
+        phase_live_bindings,
+        phase_demand,
+        phase_deferred,
+        phase_theta_bodies,
+        phase_deferred_reads,
+        phase_capture_sites,
+        phase_feedback_owner,
+        phase_capture_legality,
+        phase_feedback_captures,
+        phase_execution_parts,
+        phase_local_state,
+        phase_live_in_state
+    ))
+};
+
+pub let rewrite = || -> Schedule {
+    Schedule::Seq(List(
+        phase_seed_sets,
+        phase_order_scopes,
+        phase_prefixes,
+        phase_scope_seq,
+        phase_cap_payloads,
+        phase_cap_counts,
+        phase_plan_blocks,
+        phase_cfg_splits,
+        phase_segments,
+        phase_segment_ends,
+        phase_remap_seed,
+        phase_remap_prop,
+        phase_need_resolve,
+        phase_resolve,
+        phase_emit_block_args,
+        phase_emit_ops_and_terms,
+        phase_delete_rewritten,
+        phase_insert_rewritten,
+        phase_cleanup
+    ))
+};

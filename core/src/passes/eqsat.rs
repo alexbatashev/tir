@@ -34,7 +34,7 @@ impl Pass for EqSatPass {
         let yields = db.table(stringify!(Yield)).map_err(invalid)?;
         let mut roots: Vec<_> = db
             .rows(operands)
-            .map(|row| ExtractRoot::Key(operands, row.values().take(3).collect()))
+            .map(|row| ExtractRoot::Key(operands, row.values().take(2).collect()))
             .collect();
         roots.push(ExtractRoot::Table(yields));
         let _scope = context.begin_eqsat(root);
