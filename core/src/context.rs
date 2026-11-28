@@ -195,10 +195,6 @@ impl Context {
         (db.id(), revision)
     }
 
-    pub(crate) fn next_entity_number(&self) -> u32 {
-        self.0.next_id.load(Ordering::Relaxed)
-    }
-
     fn mint(&self) -> u32 {
         self.0.next_id.fetch_add(1, Ordering::Relaxed)
     }

@@ -72,11 +72,9 @@ pub fn print_region(
         if index > 0 || !block.attributes().is_empty() {
             print_block_label(fmt, context, &block, index as u32)?;
         }
-        fmt.push_definitions();
         for op in block.iter(context.clone()) {
-            print_selected(fmt, context, &op)?;
+            op.as_dyn_op().print(fmt)?;
         }
-        fmt.pop_definitions();
     }
     fmt.pop();
     fmt.writeln("}")?;
@@ -110,13 +108,11 @@ pub fn print_nodes_region_with(
     .unwrap_or_else(|_| region.op_ids());
     fmt.writeln(open_brace(fmt))?;
     fmt.push();
-    fmt.push_definitions();
     for op in ops {
         if !hidden.contains(&op) {
-            print_selected(fmt, context, &context.get_op(op))?;
+            context.get_op(op).as_dyn_op().print(fmt)?;
         }
     }
-    fmt.pop_definitions();
     fmt.write("->")?;
     if !results.is_empty() {
         fmt.write(" ")?;
@@ -125,110 +121,6 @@ pub fn print_nodes_region_with(
     fmt.writeln("")?;
     fmt.pop();
     fmt.writeln("}")?;
-    Ok(())
-}
-
-use crate::passes::eqsat::generated::ir_lowering_Expr as Expr;
-
-fn print_selected(
-    fmt: &mut IRFormatter<'_>,
-    context: &Context,
-    op: &crate::OpHandle,
-) -> std::fmt::Result {
-    let results = op.results();
-    let [result] = results.as_slice() else {
-        return op.clone().as_dyn_op().print(fmt);
-    };
-    let Some(term) = fmt.definition(result.number()).cloned() else {
-        return op.clone().as_dyn_op().print(fmt);
-    };
-    match term {
-        Expr::Input(source) if source.raw() == result.number() => op.clone().as_dyn_op().print(fmt),
-        Expr::Input(_) => Ok(()),
-        term => match fmt.printed_definition(&term) {
-            Some(previous) => {
-                fmt.alias_printed_value(result.number(), previous);
-                Ok(())
-            }
-            None => print_definition(fmt, context, result.number(), term),
-        },
-    }
-}
-
-fn printed_operand(
-    fmt: &mut IRFormatter<'_>,
-    context: &Context,
-    term: Expr,
-) -> Result<u32, std::fmt::Error> {
-    match term {
-        Expr::Input(input) => Ok(fmt.value_number(crate::ValueId::from_number(input.raw()))),
-        term => match fmt.printed_definition(&term) {
-            Some(id) => Ok(id),
-            None => {
-                let id = fmt.fresh_printed_value()?;
-                print_definition(fmt, context, id, term)?;
-                Ok(id)
-            }
-        },
-    }
-}
-
-fn print_definition(
-    fmt: &mut IRFormatter<'_>,
-    context: &Context,
-    id: u32,
-    term: Expr,
-) -> std::fmt::Result {
-    let ty = match &term {
-        Expr::Apply(_, ty, _) | Expr::Integer(ty, _) => *ty,
-        Expr::Input(_) => return Err(std::fmt::Error),
-    };
-    let ty = crate::TypeId::from_number(u32::try_from(ty).map_err(|_| std::fmt::Error)?);
-    let args = match &term {
-        Expr::Apply(_, _, children) => children
-            .iter()
-            .cloned()
-            .map(|child| printed_operand(fmt, context, child))
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => Vec::new(),
-    };
-
-    fmt.token('%')?;
-    fmt.write(id.to_string())?;
-    fmt.token(' ')?;
-    fmt.token('=')?;
-    fmt.token(' ')?;
-    match &term {
-        Expr::Apply(kind, _, _) => {
-            fmt.write(kind.as_str())?;
-            for (index, arg) in args.into_iter().enumerate() {
-                if index > 0 {
-                    fmt.token(',')?;
-                }
-                fmt.token(' ')?;
-                fmt.token('%')?;
-                fmt.write(arg.to_string())?;
-            }
-        }
-        Expr::Integer(_, bits) => {
-            fmt.write(stringify!(constant))?;
-            fmt.token(' ')?;
-            fmt.token('{')?;
-            fmt.write(stringify!(value))?;
-            fmt.token(' ')?;
-            fmt.token('=')?;
-            fmt.token(' ')?;
-            fmt.write(bits.to_string())?;
-            fmt.token('}')?;
-        }
-        Expr::Input(_) => return Err(std::fmt::Error),
-    }
-    fmt.token(' ')?;
-    fmt.token(':')?;
-    fmt.token(' ')?;
-    context.print_type(ty, fmt)?;
-    fmt.token('\n')?;
-    fmt.record_definition(id, term);
     Ok(())
 }
 

@@ -109,6 +109,33 @@ fn definition(context: &Context, op: &FuncOp) -> String {
 }
 
 #[test]
+fn printing_after_eqsat_uses_the_live_return_operand() {
+    let (context, module) = fixture();
+    let early = function(&context, &module, stringify!(early));
+    let mut pipeline = PassManager::new();
+    pipeline.nest::<FuncOp>().add_pass(EqSatPass::new());
+    pipeline.run(&context, module.id()).unwrap();
+
+    let live_operand = early
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<tir::func::ReturnOp>())
+        .and_then(|ret| ret.returned_value())
+        .unwrap();
+    let mut printed = String::new();
+    tir::print_ir(&early, &context, &mut tir::IRFormatter::new(&mut printed)).unwrap();
+    let printed_operand = printed.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != stringify!(func.return) {
+            return None;
+        }
+        fields.next()?.strip_prefix('%')?.parse::<u32>().ok()
+    });
+    assert_eq!(printed_operand, Some(live_operand.number()));
+}
+
+#[test]
 fn lowering_exposes_only_the_checked_catalog_to_eqsat() {
     let (context, module) = fixture();
     let early = function(&context, &module, stringify!(early));

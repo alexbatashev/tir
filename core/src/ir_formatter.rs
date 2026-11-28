@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::attributes::AttributeValue;
-use crate::passes::eqsat::generated::ir_lowering_Expr as Expr;
 use crate::utils::Rng;
 use crate::{BlockId, ValueId};
 
@@ -19,10 +18,6 @@ pub struct IRFormatter<'a> {
     /// [`IRFormatter::shuffle_nodes`].
     shuffle: Option<Rng>,
     type_params: Vec<String>,
-    definitions: Vec<(u32, Expr)>,
-    printed: Vec<Vec<(u32, Expr)>>,
-    display_aliases: Vec<(u32, u32)>,
-    next_value: u32,
 }
 
 impl<'a> IRFormatter<'a> {
@@ -35,75 +30,12 @@ impl<'a> IRFormatter<'a> {
             attribute_aliases: vec![],
             shuffle: None,
             type_params: vec![],
-            definitions: Vec::new(),
-            printed: Vec::new(),
-            display_aliases: Vec::new(),
-            next_value: 0,
         }
     }
 
-    pub(crate) fn set_definitions(&mut self, mut definitions: Vec<(u32, Expr)>, next_value: u32) {
-        definitions.sort_unstable_by_key(|(value, _)| *value);
-        self.definitions = definitions;
-        self.next_value = next_value;
-        self.display_aliases.clear();
-    }
-
-    pub(crate) fn definition(&self, value: u32) -> Option<&Expr> {
-        let index = self
-            .definitions
-            .binary_search_by_key(&value, |(id, _)| *id)
-            .ok()?;
-        Some(&self.definitions[index].1)
-    }
-
-    /// The name of a value at a use site. The stable IR identity is unchanged.
+    /// The number used to print a value's stable IR identity.
     pub fn value_number(&self, value: ValueId) -> u32 {
-        let value = match self.definition(value.number()) {
-            Some(Expr::Input(source)) => source.raw(),
-            _ => value.number(),
-        };
-        self.display_aliases
-            .iter()
-            .find_map(|&(alias, target)| (alias == value).then_some(target))
-            .unwrap_or(value)
-    }
-
-    pub(crate) fn push_definitions(&mut self) {
-        self.printed.push(Vec::new());
-    }
-
-    pub(crate) fn pop_definitions(&mut self) {
-        self.printed.pop();
-    }
-
-    pub(crate) fn printed_definition(&self, expr: &Expr) -> Option<u32> {
-        self.printed
-            .last()?
-            .iter()
-            .find(|(_, printed)| printed == expr)
-            .map(|(id, _)| *id)
-    }
-
-    pub(crate) fn alias_printed_value(&mut self, value: u32, previous: u32) {
-        self.display_aliases.push((value, previous));
-    }
-
-    pub(crate) fn record_definition(&mut self, id: u32, expr: Expr) {
-        if let Some(frame) = self.printed.last_mut() {
-            frame.push((id, expr));
-        }
-    }
-
-    pub(crate) fn fresh_printed_value(&mut self) -> Result<u32, std::fmt::Error> {
-        let value = self.next_value;
-        self.next_value = value.checked_add(1).ok_or(std::fmt::Error)?;
-        Ok(value)
-    }
-
-    pub(crate) fn token(&mut self, token: char) -> std::fmt::Result {
-        let mut bytes = [0; 4];
-        self.write(token.encode_utf8(&mut bytes))
+        value.number()
     }
 
     /// Print every unordered region in a random order its dependencies allow,
