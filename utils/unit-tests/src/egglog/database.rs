@@ -982,11 +982,11 @@ fn set_indexing_vec_filtering_and_dag_postorder_work_on_eq_sorts() {
     use tir_egglog::EGraph;
 
     let span = tir_egglog::span!();
-    let call = |head: &str, args: Vec<Expr>| Expr::Call(span.clone(), head.into(), args);
-    let var = |name: &str| Expr::Var(span.clone(), name.into());
-    let int = |n: i64| Expr::Lit(span.clone(), Literal::Int(n));
+    let call = |head: &str, args: Vec<Expr>| Expr::Call(span, head.into(), args);
+    let var = |name: &str| Expr::Var(span, name.into());
+    let int = |n: i64| Expr::Lit(span, Literal::Int(n));
     let variant = |name: &str| Variant {
-        span: span.clone(),
+        span,
         name: name.into(),
         types: vec![],
         cost: None,
@@ -996,22 +996,22 @@ fn set_indexing_vec_filtering_and_dag_postorder_work_on_eq_sorts() {
     let mut eg = EGraph::default();
     eg.run_program(vec![
         Command::Datatype {
-            span: span.clone(),
+            span,
             name: "Node".into(),
             variants: vec![variant("A"), variant("B"), variant("C"), variant("D")],
         },
         Command::Sort {
-            span: span.clone(),
+            span,
             name: "NSet".into(),
             presort_and_args: Some(("Set".into(), vec![var("Node")])),
         },
         Command::Sort {
-            span: span.clone(),
+            span,
             name: "NVec".into(),
             presort_and_args: Some(("Vec".into(), vec![var("Node")])),
         },
         Command::Sort {
-            span: span.clone(),
+            span,
             name: "NAdj".into(),
             presort_and_args: Some(("Map".into(), vec![var("Node"), var("NVec")])),
         },

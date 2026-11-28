@@ -1944,43 +1944,105 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool) -> Stri
 
     // 10. Program<'db> struct (emitted when not catalog_only)
     if !catalog_only {
-        out.push_str("pub struct Program<'db> {\n    db: &'db mut ::tir_egglog::Database,\n");
-        if has_code {
-            out.push_str("    code: ::tir_egglog::Program,\n");
-        }
-        for idx in 0..exported_tables.len() {
-            let _ = writeln!(out, "    table_{idx}: ::tir_egglog::TableId,");
-        }
-        out.push_str("}\n\n");
+        emit_program_struct(b, has_code, &exported_tables, &prog_methods, &mut out);
+    }
 
+    out
+}
+
+fn emit_program_struct(
+    b: &MlProgramBundle,
+    has_code: bool,
+    exported_tables: &[&MlTable],
+    prog_methods: &str,
+    out: &mut String,
+) {
+    out.push_str("pub struct Program<'db> {\n    db: &'db mut ::tir_egglog::Database,\n");
+    if has_code {
+        out.push_str("    code: ::tir_egglog::Program,\n");
+        out.push_str("    collect_locals: bool,\n");
+    }
+    for idx in 0..exported_tables.len() {
+        let _ = writeln!(out, "    table_{idx}: ::tir_egglog::TableId,");
+    }
+    out.push_str("}\n\n");
+    if has_code {
         out.push_str(
-            "#[allow(clippy::type_complexity, clippy::cognitive_complexity)]\nimpl<'db> Program<'db> {\n",
+            "impl Drop for Program<'_> {\n\
+             \x20   fn drop(&mut self) {\n\
+             \x20       if self.collect_locals {\n\
+             \x20           self.code.release_locals();\n\
+             \x20           self.db.collect_local_tables();\n\
+             \x20       }\n\
+             \x20   }\n\
+             }\n\n",
         );
+    }
+
+    out.push_str(
+        "#[allow(clippy::type_complexity, clippy::cognitive_complexity)]\nimpl<'db> Program<'db> {\n",
+    );
+    out.push_str(
+        "    pub fn load(db: &'db mut ::tir_egglog::Database) -> DecodeResult<Self> {\n\
+         \x20       Self::load_with_tables(db, &[])\n\
+         \x20   }\n",
+    );
+    out.push_str(
+        "    pub fn load_with_tables(\n\
+         \x20       db: &'db mut ::tir_egglog::Database,\n\
+         \x20       inputs: &[(&str, &::tir_egglog::LocalTable)],\n\
+         \x20   ) -> DecodeResult<Self> {\n\
+         \x20       let _ = inputs;\n\
+         \x20       install_schema(db)?;\n",
+    );
+    if has_code {
         out.push_str(
-            "    pub fn load(db: &'db mut ::tir_egglog::Database) -> DecodeResult<Self> {\n\
-             \x20       Self::load_with_tables(db, &[])\n\
-             \x20   }\n",
+            "        let (code, _) = ::tir_egglog::Program::from_static_with_tables(CODE, db, &[], inputs)?;\n",
         );
+    }
+    if !exported_tables.is_empty() {
         out.push_str(
-            "    pub fn load_with_tables(\n\
+            "        let resolve = |name: &str| -> DecodeResult<::tir_egglog::TableId> {\n\
+             \x20           match inputs.iter().find(|(alias, _)| *alias == name) {\n\
+             \x20               Some((_, handle)) => Ok(handle.id(db)?),\n\
+             \x20               None => Ok(db.table(name)?),\n\
+             \x20           }\n\
+             \x20       };\n",
+        );
+        for (idx, tbl) in exported_tables.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "        let table_{idx} = resolve({:?})?;",
+                tbl.engine_name
+            );
+        }
+    }
+    out.push_str("        Ok(Self { db");
+    if has_code {
+        out.push_str(", code, collect_locals: false");
+    }
+    for idx in 0..exported_tables.len() {
+        let _ = write!(out, ", table_{idx}");
+    }
+    out.push_str(" })\n    }\n");
+    if has_code {
+        out.push_str(
+            "    pub fn load_local(\n\
              \x20       db: &'db mut ::tir_egglog::Database,\n\
              \x20       inputs: &[(&str, &::tir_egglog::LocalTable)],\n\
              \x20   ) -> DecodeResult<Self> {\n\
-             \x20       let _ = inputs;\n\
-             \x20       install_schema(db)?;\n",
+             \x20       let (code, locals) = ::tir_egglog::Program::from_static_local(CODE, db, inputs)?;\n",
         );
-        if has_code {
-            out.push_str(
-                "        let (code, _) = ::tir_egglog::Program::from_static_with_tables(CODE, db, &[], inputs)?;\n",
-            );
-        }
         if !exported_tables.is_empty() {
             out.push_str(
                 "        let resolve = |name: &str| -> DecodeResult<::tir_egglog::TableId> {\n\
-                 \x20           match inputs.iter().find(|(alias, _)| *alias == name) {\n\
-                 \x20               Some((_, handle)) => Ok(handle.id(db)?),\n\
-                 \x20               None => Ok(db.table(name)?),\n\
+                 \x20           if let Some((_, handle)) = inputs.iter().find(|(alias, _)| *alias == name) {\n\
+                 \x20               return Ok(handle.id(db)?);\n\
                  \x20           }\n\
+                 \x20           if let Some((_, handle)) = locals.iter().find(|(alias, _)| alias == name) {\n\
+                 \x20               return Ok(handle.id(db)?);\n\
+                 \x20           }\n\
+                 \x20           Ok(db.table(name)?)\n\
                  \x20       };\n",
             );
             for (idx, tbl) in exported_tables.iter().enumerate() {
@@ -1990,66 +2052,63 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool) -> Stri
                     tbl.engine_name
                 );
             }
+        } else {
+            out.push_str("        let _ = locals;\n");
         }
-        out.push_str("        Ok(Self { db");
-        if has_code {
-            out.push_str(", code");
-        }
+        out.push_str("        Ok(Self { db, code, collect_locals: true");
         for idx in 0..exported_tables.len() {
             let _ = write!(out, ", table_{idx}");
         }
         out.push_str(" })\n    }\n");
-
-        // Common utility methods
-        out.push_str(
-            "    pub fn rebuild(&mut self) -> Result<(), ::tir_egglog::Error> { self.db.rebuild() }\n\
-             \x20   pub fn color(&mut self, parents: &[::tir_egglog::Color]) -> ::tir_egglog::Color { self.db.color(parents) }\n\
-             \x20   pub fn union_in<T>(&mut self, color: ::tir_egglog::Color, a: Class<T>, b: Class<T>) -> Result<(), ::tir_egglog::Error> {\n\
-             \x20       let av = a.value_for(self.db.id())?;\n\
-             \x20       let bv = b.value_for(self.db.id())?;\n\
-             \x20       self.db.union_in(color, av, bv);\n\
-             \x20       Ok(())\n\
-             \x20   }\n\
-             \x20   pub fn listed<'a, K, R>(&'a self, index: &Index<K, R>, key: K) -> Result<impl Iterator<Item = DecodeResult<R>> + use<'a, K, R>, ::tir_egglog::Error> {\n\
-             \x20       if index.database != self.db.id() { return Err(::tir_egglog::Error::Unsupported(\"index belongs to a different database\".into())); }\n\
-             \x20       let db = &*self.db;\n\
-             \x20       let kval = (index.key)(db, key)?;\n\
-             \x20       let decode = index.decode;\n\
-             \x20       Ok(db.listed(index.index, &[kval]).map(move |row| decode(db, row)))\n\
-             \x20   }\n",
-        );
-
-        if has_code {
-            out.push_str(
-                "    pub fn run_schedule(&mut self, schedule: &::tir_egglog::Schedule) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
-                 \x20       self.code.run(self.db, schedule, &[])\n\
-                 \x20   }\n\
-                 \x20   pub fn load_rules(&mut self, collection: &::tir_egglog::RuleCollection) -> Result<(::tir_egglog::Program, &'static str), ::tir_egglog::LoadError> {\n\
-                 \x20       collection.load(self.db)\n\
-                 \x20   }\n\
-                 \x20   pub fn run_rules(&mut self, program: &mut ::tir_egglog::Program, schedule: &::tir_egglog::Schedule) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
-                 \x20       program.run(self.db, schedule, &[])\n\
-                 \x20   }\n\
-                 \x20   pub fn run_schedule_with_after(\n\
-                 \x20       &mut self,\n\
-                 \x20       schedule: &::tir_egglog::Schedule,\n\
-                 \x20       phase: &str,\n\
-                 \x20       extras: &mut [(&mut ::tir_egglog::Program, &str)],\n\
-                 \x20       after: impl FnMut(&mut ::tir_egglog::Database) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error>,\n\
-                 \x20   ) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
-                 \x20       self.code.run_with_after(self.db, schedule, &[], phase, extras, after)\n\
-                 \x20   }\n",
-            );
-        }
-
-        // Enum constructor lookup/rows/index_by_result methods
-        for en in &b.enums {
-            emit_enum_program_methods(en, &mut out);
-        }
-
-        out.push_str(&prog_methods);
-        out.push_str("}\n");
     }
 
-    out
+    // Common utility methods
+    out.push_str(
+        "    pub fn rebuild(&mut self) -> Result<(), ::tir_egglog::Error> { self.db.rebuild() }\n\
+         \x20   pub fn color(&mut self, parents: &[::tir_egglog::Color]) -> ::tir_egglog::Color { self.db.color(parents) }\n\
+         \x20   pub fn union_in<T>(&mut self, color: ::tir_egglog::Color, a: Class<T>, b: Class<T>) -> Result<(), ::tir_egglog::Error> {\n\
+         \x20       let av = a.value_for(self.db.id())?;\n\
+         \x20       let bv = b.value_for(self.db.id())?;\n\
+         \x20       self.db.union_in(color, av, bv);\n\
+         \x20       Ok(())\n\
+         \x20   }\n\
+         \x20   pub fn listed<'a, K, R>(&'a self, index: &Index<K, R>, key: K) -> Result<impl Iterator<Item = DecodeResult<R>> + use<'a, K, R>, ::tir_egglog::Error> {\n\
+         \x20       if index.database != self.db.id() { return Err(::tir_egglog::Error::Unsupported(\"index belongs to a different database\".into())); }\n\
+         \x20       let db = &*self.db;\n\
+         \x20       let kval = (index.key)(db, key)?;\n\
+         \x20       let decode = index.decode;\n\
+         \x20       Ok(db.listed(index.index, &[kval]).map(move |row| decode(db, row)))\n\
+         \x20   }\n",
+    );
+
+    if has_code {
+        out.push_str(
+            "    pub fn run_schedule(&mut self, schedule: &::tir_egglog::Schedule) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
+             \x20       self.code.run(self.db, schedule, &[])\n\
+             \x20   }\n\
+             \x20   pub fn load_rules(&mut self, collection: &::tir_egglog::RuleCollection) -> Result<(::tir_egglog::Program, &'static str), ::tir_egglog::LoadError> {\n\
+             \x20       collection.load(self.db)\n\
+             \x20   }\n\
+             \x20   pub fn run_rules(&mut self, program: &mut ::tir_egglog::Program, schedule: &::tir_egglog::Schedule) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
+             \x20       program.run(self.db, schedule, &[])\n\
+             \x20   }\n\
+             \x20   pub fn run_schedule_with_after(\n\
+             \x20       &mut self,\n\
+             \x20       schedule: &::tir_egglog::Schedule,\n\
+             \x20       phase: &str,\n\
+             \x20       extras: &mut [(&mut ::tir_egglog::Program, &str)],\n\
+             \x20       after: impl FnMut(&mut ::tir_egglog::Database) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error>,\n\
+             \x20   ) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
+             \x20       self.code.run_with_after(self.db, schedule, &[], phase, extras, after)\n\
+             \x20   }\n",
+        );
+    }
+
+    // Enum constructor lookup/rows/index_by_result methods
+    for en in &b.enums {
+        emit_enum_program_methods(en, out);
+    }
+
+    out.push_str(prog_methods);
+    out.push_str("}\n");
 }

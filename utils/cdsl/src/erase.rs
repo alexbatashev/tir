@@ -2275,7 +2275,7 @@ fn rel_name_from_prefix(full: &str, prefix: Option<&str>) -> String {
 fn enum_rust_and_egg_name(full: &str, prefix: Option<&str>) -> (String, String) {
     let rel = rel_name_from_prefix(full, prefix);
     let rust = rel.replace("::", "_");
-    let egg = rel;
+    let egg = full.to_owned();
     (rust, egg)
 }
 

@@ -206,6 +206,36 @@ impl Program {
         result
     }
 
+    pub fn from_static_local(
+        bytes: &'static [u8],
+        db: &mut Database,
+        inputs: &[(&str, &LocalTable)],
+    ) -> Result<(Self, Vec<(String, LocalTable)>), LoadError> {
+        let (file, code) = file::decode_static(bytes)?;
+        let local_names: Vec<String> = file
+            .tables
+            .iter()
+            .filter(|decl| {
+                !inputs.iter().any(|(alias, _)| *alias == decl.name)
+                    && db.schema().table_named(&decl.name).is_none()
+            })
+            .map(|decl| decl.name.clone())
+            .collect();
+        let refs: Vec<&str> = local_names.iter().map(String::as_str).collect();
+        let result = Self::bound(file, code, db, &refs, inputs);
+        match result {
+            Ok((program, tables)) => Ok((program, local_names.into_iter().zip(tables).collect())),
+            Err(err) => {
+                db.collect_local_tables();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn release_locals(&mut self) {
+        self.local_tables.clear();
+    }
+
     fn bound(
         file: ProgramFile,
         code: file::Code,
