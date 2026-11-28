@@ -91,9 +91,9 @@ fn codec_rust_ty(c: &MlCodec) -> String {
         MlCodec::Unit => "()".to_owned(),
         MlCodec::BigInt => "::tir_egglog::sort::BigInt".to_owned(),
         MlCodec::NativeId => "::tir_egglog::NativeIdentity".to_owned(),
-        MlCodec::NewtypeInt { rust_name, .. } | MlCodec::NewtypeNative { rust_name } => {
-            rust_name.clone()
-        }
+        MlCodec::NewtypeInt { rust_name, .. }
+        | MlCodec::NewtypeNative { rust_name }
+        | MlCodec::NewtypeEq { rust_name, .. } => rust_name.clone(),
         MlCodec::Enum { rust_name, .. } => rust_name.clone(),
         MlCodec::Container { kind, args, .. } => match kind {
             ContainerKind::Vec | ContainerKind::Set | ContainerKind::MultiSet => {
@@ -184,6 +184,9 @@ fn codec_encode(c: &MlCodec, db: &str, expr: &str) -> String {
             format!("{db}.base(i64::from(({expr}).raw()))")
         }
         MlCodec::NewtypeNative { .. } => format!("{db}.base(({expr}).declaration())"),
+        MlCodec::NewtypeEq { .. } => {
+            format!("{db}.find(::tir_egglog::Value::new(({expr}).raw()))")
+        }
         MlCodec::Enum { .. } => format!("({expr}).value_for({db}.id())?"),
         MlCodec::Container { kind, args, .. } => {
             let kpath = container_kind_path(*kind);
@@ -227,6 +230,9 @@ fn codec_encode_prim(c: &MlCodec, p: &str, expr: &str) -> String {
         MlCodec::NewtypeInt { wide: true, .. } => format!("{p}.base(({expr}).raw())"),
         MlCodec::NewtypeInt { wide: false, .. } => format!("{p}.base(i64::from(({expr}).raw()))"),
         MlCodec::NewtypeNative { .. } => format!("{p}.base(({expr}).declaration())"),
+        MlCodec::NewtypeEq { .. } => {
+            format!("{p}.find(::tir_egglog::Value::new(({expr}).raw()))")
+        }
         MlCodec::Enum { .. } => expr.to_owned(),
         MlCodec::Container { kind, args, .. } => {
             let kpath = container_kind_path(*kind);
@@ -284,6 +290,9 @@ fn codec_decode_val(c: &MlCodec, db: &str, val: &str, prim: bool) -> String {
         MlCodec::NewtypeNative { rust_name } => format!(
             "{rust_name}::decode({db}, {db}.base_value::<::tir_egglog::NativeIdentity>({val}))?"
         ),
+        MlCodec::NewtypeEq { rust_name, .. } => {
+            format!("{rust_name}::from_raw({db}.find({val}).raw())")
+        }
         MlCodec::Enum { .. } if prim => format!("{db}.find({val})"),
         MlCodec::Enum { .. } => format!("Class::new({db}, {val})"),
         MlCodec::Container { kind, args, .. } => {
@@ -344,7 +353,7 @@ fn codec_decode_cell(c: &MlCodec, db: &str, val: &str, captured: Option<&str>) -
                 )
             }
         }
-        MlCodec::Container { kind, args, .. } if c.holds_eq() => {
+        MlCodec::Container { kind, args, .. } if c.needs_extraction() => {
             let kpath = container_kind_path(*kind);
             let lookup = format!(
                 "{db}.container_value::<::tir_egglog::sort::Container<{kpath}>>({val}).ok_or_else(|| ::tir_egglog::Error::Unsupported(\"missing container value\".into()))?"
@@ -411,6 +420,14 @@ fn codec_decode_term(c: &MlCodec, arg: &str, box_enum: bool) -> String {
         MlCodec::NewtypeNative { rust_name } => format!(
             "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Native(v)) => {rust_name}::decode(_db, *v)?, _ => return Err(invalid()) }}"
         ),
+        MlCodec::NewtypeEq {
+            rust_name,
+            egg_sort,
+            ..
+        } => format!(
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Var(v) => {{ let raw = v.strip_prefix({:?}).and_then(|s| s.parse::<u32>().ok()).ok_or_else(invalid)?; {rust_name}::from_raw(raw) }}, _ => return Err(invalid()) }}",
+            format!("{egg_sort}#")
+        ),
         MlCodec::Enum { rust_name, .. } => {
             if box_enum {
                 format!("Box::new({rust_name}::decode(_db, terms, *{arg})?)")
@@ -475,34 +492,35 @@ fn collect_bundle_newtypes(
     b: &MlProgramBundle,
     ints: &mut BTreeMap<String, bool>,
     natives: &mut BTreeSet<String>,
+    eqs: &mut BTreeSet<String>,
 ) {
     for en in &b.enums {
         for v in &en.variants {
             for fc in &v.fields {
-                fc.collect_newtypes(ints, natives);
+                fc.collect_newtypes(ints, natives, eqs);
             }
         }
     }
     for tbl in &b.tables {
         for col in &tbl.cols {
-            col.codec.collect_newtypes(ints, natives);
+            col.codec.collect_newtypes(ints, natives, eqs);
         }
     }
     for ext in &b.externs {
         for (c, _) in &ext.inputs {
-            c.collect_newtypes(ints, natives);
+            c.collect_newtypes(ints, natives, eqs);
         }
-        ext.output.0.collect_newtypes(ints, natives);
+        ext.output.0.collect_newtypes(ints, natives, eqs);
     }
     for memo in &b.memos {
         for (_, c) in &memo.params {
-            c.collect_newtypes(ints, natives);
+            c.collect_newtypes(ints, natives, eqs);
         }
         match &memo.body {
             MlMemoBody::Tables { outputs } => {
                 for (_, _, cs) in outputs {
                     for c in cs {
-                        c.collect_newtypes(ints, natives);
+                        c.collect_newtypes(ints, natives, eqs);
                     }
                 }
             }
@@ -513,11 +531,11 @@ fn collect_bundle_newtypes(
             } => {
                 for (_, _, cs) in tables {
                     for c in cs {
-                        c.collect_newtypes(ints, natives);
+                        c.collect_newtypes(ints, natives, eqs);
                     }
                 }
                 for (_, c) in query_params {
-                    c.collect_newtypes(ints, natives);
+                    c.collect_newtypes(ints, natives, eqs);
                 }
             }
             MlMemoBody::Value { ret_ty, .. } => {
@@ -525,18 +543,19 @@ fn collect_bundle_newtypes(
                     ty: &MlValueTy,
                     ints: &mut BTreeMap<String, bool>,
                     natives: &mut BTreeSet<String>,
+                    eqs: &mut BTreeSet<String>,
                 ) {
                     match ty {
                         MlValueTy::Unit => {}
-                        MlValueTy::Scalar(c) => c.collect_newtypes(ints, natives),
+                        MlValueTy::Scalar(c) => c.collect_newtypes(ints, natives, eqs),
                         MlValueTy::Tuple(ts) => {
                             for t in ts {
-                                visit_val_ty(t, ints, natives);
+                                visit_val_ty(t, ints, natives, eqs);
                             }
                         }
                     }
                 }
-                visit_val_ty(ret_ty, ints, natives);
+                visit_val_ty(ret_ty, ints, natives, eqs);
             }
         }
     }
@@ -546,9 +565,10 @@ fn emit_prelude(b: &MlProgramBundle, out: &mut String) {
     out.push_str("type DecodeResult<T> = Result<T, Box<dyn std::error::Error>>;\n\n");
     let mut ints = BTreeMap::new();
     let mut natives = BTreeSet::new();
-    collect_bundle_newtypes(b, &mut ints, &mut natives);
-    for (name, wide) in ints {
-        let raw_ty = if wide { "i64" } else { "u32" };
+    let mut eqs = BTreeSet::new();
+    collect_bundle_newtypes(b, &mut ints, &mut natives, &mut eqs);
+    for (name, wide) in &ints {
+        let raw_ty = if *wide { "i64" } else { "u32" };
         let _ = writeln!(
             out,
             "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n\
@@ -556,6 +576,22 @@ fn emit_prelude(b: &MlProgramBundle, out: &mut String) {
              impl {name} {{\n\
              \x20   pub const fn from_raw(raw: {raw_ty}) -> Self {{ Self(raw) }}\n\
              \x20   pub const fn raw(self) -> {raw_ty} {{ self.0 }}\n\
+             }}\n"
+        );
+    }
+    for name in eqs {
+        if ints.contains_key(&name) {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n\
+             pub struct {name}(u32);\n\
+             impl {name} {{\n\
+             \x20   pub const fn from_raw(raw: u32) -> Self {{ Self(raw) }}\n\
+             \x20   pub const fn raw(self) -> u32 {{ self.0 }}\n\
+             \x20   pub const fn from_value(value: ::tir_egglog::Value) -> Self {{ Self(value.raw()) }}\n\
+             \x20   pub const fn value(self) -> ::tir_egglog::Value {{ ::tir_egglog::Value::new(self.0) }}\n\
              }}\n"
         );
     }
@@ -856,7 +892,7 @@ fn emit_table_aliases_and_methods(
     let pascal = pascal_from_snake(tname);
     let row_ty = format!("{pascal}Row");
     let class_row_ty = format!("{pascal}ClassRow");
-    let has_enum = tbl.cols.iter().any(|c| c.codec.holds_eq());
+    let has_enum = tbl.cols.iter().any(|c| c.codec.needs_extraction());
     let mut row_cols = String::new();
     let mut class_cols = String::new();
     for c in &tbl.cols {
@@ -1195,7 +1231,10 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String) {
     let memo_key = format!("@cdsl:memo:{fname}");
     let scoped_root = matches!(
         memo.params.first(),
-        Some((_, MlCodec::NewtypeInt { scoped: true, .. }))
+        Some((
+            _,
+            MlCodec::NewtypeInt { scoped: true, .. } | MlCodec::NewtypeEq { scoped: true, .. }
+        ))
     );
 
     // Schedule helper
@@ -1249,7 +1288,7 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String) {
                         out,
                         "    pub fn table_{fi}(&self) -> &::tir_egglog::LocalTable {{ &self.{fi} }}"
                     );
-                    let has_enum = codecs.iter().any(MlCodec::holds_eq);
+                    let has_enum = codecs.iter().any(MlCodec::needs_extraction);
                     let ext_decl = if has_enum {
                         "let extractor = std::cell::OnceCell::new(); "
                     } else {

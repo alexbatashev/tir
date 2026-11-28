@@ -137,6 +137,7 @@ pub enum Merge<V> {
 
 pub type Relation<Args>;
 pub type Table<K, V, M: Merge<V>>;
+pub type Fresh<K, V>;
 
 extract egglog Merge => "merge" [
     Union  => "union",
@@ -149,6 +150,7 @@ extract egglog Merge => "merge" [
 ];
 extract egglog Relation => "@relation";
 extract egglog Table    => "@table";
+extract egglog Fresh    => "@fresh";
 
 // ── Engine IR (staged at compile time via NbE -> TEGG v15 bytecode) ──────────
 

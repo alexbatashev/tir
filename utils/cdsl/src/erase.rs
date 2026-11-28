@@ -223,6 +223,11 @@ pub enum MlCodec {
     NewtypeNative {
         rust_name: String,
     },
+    NewtypeEq {
+        rust_name: String,
+        egg_sort: String,
+        scoped: bool,
+    },
     Enum {
         qname: Sym,
         rust_name: String,
@@ -239,8 +244,16 @@ pub enum MlCodec {
 impl MlCodec {
     pub fn holds_eq(&self) -> bool {
         match self {
-            Self::Enum { .. } => true,
+            Self::Enum { .. } | Self::NewtypeEq { .. } => true,
             Self::Container { args, .. } => args.iter().any(Self::holds_eq),
+            _ => false,
+        }
+    }
+
+    pub fn needs_extraction(&self) -> bool {
+        match self {
+            Self::Enum { .. } => true,
+            Self::Container { args, .. } => args.iter().any(Self::needs_extraction),
             _ => false,
         }
     }
@@ -267,6 +280,7 @@ impl MlCodec {
         &self,
         ints: &mut BTreeMap<String, bool>,
         natives: &mut BTreeSet<String>,
+        eqs: &mut BTreeSet<String>,
     ) {
         match self {
             Self::NewtypeInt {
@@ -277,9 +291,12 @@ impl MlCodec {
             Self::NewtypeNative { rust_name } => {
                 natives.insert(rust_name.clone());
             }
+            Self::NewtypeEq { rust_name, .. } => {
+                eqs.insert(rust_name.clone());
+            }
             Self::Container { args, .. } => {
                 for a in args {
-                    a.collect_newtypes(ints, natives);
+                    a.collect_newtypes(ints, natives, eqs);
                 }
             }
             _ => {}
@@ -318,6 +335,7 @@ pub struct MlTable {
     pub kind: TableKind,
     pub cols: Vec<MlCol>,
     pub merge: MergeKind,
+    pub unextractable: bool,
     pub exported: bool,
 }
 
@@ -821,6 +839,7 @@ fn decode_schema_table(sig: &Signature, t: &Term) -> Result<IrTable, Error> {
                     cols,
                     keys: None,
                     merge: MergeKind::None,
+                    unextractable: false,
                 }),
                 Some("constructor") => Ok(IrTable {
                     name,
@@ -828,6 +847,7 @@ fn decode_schema_table(sig: &Signature, t: &Term) -> Result<IrTable, Error> {
                     cols,
                     keys: None,
                     merge: MergeKind::Union,
+                    unextractable: false,
                 }),
                 Some("function") => {
                     let m_str = decode_str(sig, &args[2])?;
@@ -837,6 +857,7 @@ fn decode_schema_table(sig: &Signature, t: &Term) -> Result<IrTable, Error> {
                         cols,
                         keys: None,
                         merge: decode_merge_str(&m_str),
+                        unextractable: false,
                     })
                 }
                 Some("function_k") => {
@@ -848,6 +869,7 @@ fn decode_schema_table(sig: &Signature, t: &Term) -> Result<IrTable, Error> {
                         cols,
                         keys: Some(keys),
                         merge: decode_merge_str(&m_str),
+                        unextractable: false,
                     })
                 }
                 _ => Err(Error(format!(
@@ -2346,11 +2368,27 @@ fn value_to_codec(
                         },
                     },
                     other if other != "compile_time" && !other.starts_with('@') => {
-                        let rust_name = rtag.unwrap_or_else(|| leaf_name(full)).to_owned();
-                        MlCodec::Enum {
-                            qname: *sym,
-                            rust_name,
-                            egg_sort: other.to_owned(),
+                        let is_enum = sig.inds.get(sym).is_some_and(|ind| !ind.ictors.is_empty());
+                        if is_enum {
+                            let rust_name = rtag.unwrap_or_else(|| leaf_name(full)).to_owned();
+                            MlCodec::Enum {
+                                qname: *sym,
+                                rust_name,
+                                egg_sort: other.to_owned(),
+                            }
+                        } else {
+                            let (rust_name, scoped) = match rtag {
+                                Some(s) if s.starts_with("@scoped:") => {
+                                    (s.strip_prefix("@scoped:").unwrap().to_owned(), true)
+                                }
+                                Some(s) => (s.to_owned(), false),
+                                None => (leaf_name(full).to_owned(), false),
+                            };
+                            MlCodec::NewtypeEq {
+                                rust_name,
+                                egg_sort: other.to_owned(),
+                                scoped,
+                            }
                         }
                     }
                     _ => return Err(Error(format!("unsupported table column type `{full}`"))),
@@ -2549,6 +2587,7 @@ fn try_decode_table_axiom(
                 kind: TableKind::Relation,
                 cols,
                 merge: MergeKind::None,
+                unextractable: false,
                 exported,
             }))
         }
@@ -2568,6 +2607,26 @@ fn try_decode_table_axiom(
                 kind: TableKind::Function,
                 cols,
                 merge,
+                unextractable: false,
+                exported,
+            }))
+        }
+        Some("@fresh") if args.len() == 2 => {
+            let mut cols = decode_cols_from_value(sig, &args[0], prefix)?;
+            let (val_codec, val_sort) = value_to_codec(sig, &args[1], prefix)?;
+            cols.push(MlCol {
+                name: None,
+                codec: val_codec,
+                egg_sort: val_sort,
+            });
+            Ok(Some(MlTable {
+                qname: name,
+                rust_name,
+                engine_name,
+                kind: TableKind::Constructor,
+                cols,
+                merge: MergeKind::Union,
+                unextractable: true,
                 exported,
             }))
         }
@@ -2881,7 +2940,7 @@ fn build_program_bundle(
                 && sig
                     .types
                     .get(name)
-                    .is_some_and(|vty| matches!(vty.as_ref(), Value::Ind(tc, _) if matches!(egg_tag(sig, *tc), Some(("@relation" | "@table", _)))))
+                    .is_some_and(|vty| matches!(vty.as_ref(), Value::Ind(tc, _) if matches!(egg_tag(sig, *tc), Some(("@relation" | "@table" | "@fresh", _)))))
         }
         Decl::Reexport(alias, _) => {
             matches_module_prefix(sig.interner.resolve(*alias), module_prefix)
@@ -3691,22 +3750,32 @@ fn erase_driver_infer(
 }
 
 fn collect_codec_sorts(c: &MlCodec, seen: &mut BTreeSet<String>, sorts: &mut Vec<IrSort>) {
-    if let MlCodec::Container {
-        kind,
-        egg_sort,
-        args,
-        arg_sorts,
-    } = c
-    {
-        for a in args {
-            collect_codec_sorts(a, seen, sorts);
+    match c {
+        MlCodec::NewtypeEq { egg_sort, .. } | MlCodec::Enum { egg_sort, .. } => {
+            if seen.insert(egg_sort.clone()) {
+                sorts.push(IrSort {
+                    name: egg_sort.clone(),
+                    class: SortClass::EqSort,
+                });
+            }
         }
-        if seen.insert(egg_sort.clone()) {
-            sorts.push(IrSort {
-                name: egg_sort.clone(),
-                class: SortClass::Container(*kind, arg_sorts.clone()),
-            });
+        MlCodec::Container {
+            kind,
+            egg_sort,
+            args,
+            arg_sorts,
+        } => {
+            for a in args {
+                collect_codec_sorts(a, seen, sorts);
+            }
+            if seen.insert(egg_sort.clone()) {
+                sorts.push(IrSort {
+                    name: egg_sort.clone(),
+                    class: SortClass::Container(*kind, arg_sorts.clone()),
+                });
+            }
         }
+        _ => {}
     }
 }
 
@@ -3781,6 +3850,7 @@ fn build_ir_schema(
                 cols,
                 keys: None,
                 merge: MergeKind::Union,
+                unextractable: false,
             });
         }
     }
@@ -3791,6 +3861,7 @@ fn build_ir_schema(
             cols: tbl.cols.iter().map(|c| c.egg_sort.clone()).collect(),
             keys: None,
             merge: tbl.merge.clone(),
+            unextractable: tbl.unextractable,
         });
     }
     (sorts, ir_externs, ir_tables)

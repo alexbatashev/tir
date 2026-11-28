@@ -95,6 +95,7 @@ pub struct IrTable {
     pub cols: Vec<String>,
     pub keys: Option<usize>,
     pub merge: MergeKind,
+    pub unextractable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -306,7 +307,17 @@ pub fn pp_egg(prog: &IrProgram) -> String {
             }
             TableKind::Constructor => {
                 let (out_s, ins) = t.cols.split_last().unwrap();
-                let _ = writeln!(out, "(constructor {} ({}) {out_s})", t.name, ins.join(" "));
+                let flag = if t.unextractable {
+                    " :unextractable"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "(constructor {} ({}) {out_s}{flag})",
+                    t.name,
+                    ins.join(" ")
+                );
             }
             TableKind::Function => {
                 let (out_s, ins) = t.cols.split_last().unwrap();
@@ -411,6 +422,7 @@ struct VmTable {
     keys: usize,
     merge: Option<VmMerge>,
     shapes: Vec<usize>,
+    unextractable: bool,
 }
 
 struct VmExtern {
@@ -778,6 +790,7 @@ impl<'a> SchemaEnv<'a> {
                 keys,
                 merge,
                 shapes,
+                unextractable: t.unextractable,
             });
         }
         env
@@ -1596,17 +1609,98 @@ struct RuleCompiler<'a, 'b> {
     used_idxs: &'b mut Vec<usize>,
 }
 
+fn infer_arg_sorts(env: &SchemaEnv<'_>, rules: &[IrRule]) -> HashMap<u32, usize> {
+    fn walk_atom(
+        env: &SchemaEnv<'_>,
+        atom: &IrAtom,
+        expected: Option<usize>,
+        out: &mut HashMap<u32, usize>,
+    ) {
+        match atom {
+            IrAtom::Arg(n) => {
+                if let Some(s) = expected {
+                    out.entry(*n).or_insert(s);
+                }
+            }
+            IrAtom::Call(f, xs) => {
+                if let Some(&tid) = env.table_ids.get(f) {
+                    let cols = &env.vtables[tid].cols;
+                    for (i, x) in xs.iter().enumerate() {
+                        walk_atom(env, x, cols.get(i).copied(), out);
+                    }
+                } else {
+                    for (i, x) in xs.iter().enumerate() {
+                        let exp = child_expected_sort(env, f, expected, i);
+                        walk_atom(env, x, exp, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = HashMap::new();
+    for r in rules {
+        for f in &r.facts {
+            match f {
+                IrFact::Row(t, xs) | IrFact::NotRow(t, xs) => {
+                    if let Some(&tid) = env.table_ids.get(t) {
+                        let cols = &env.vtables[tid].cols;
+                        for (i, x) in xs.iter().enumerate() {
+                            walk_atom(env, x, cols.get(i).copied(), &mut out);
+                        }
+                    }
+                }
+                IrFact::Eq(a, b)
+                | IrFact::Neq(a, b)
+                | IrFact::Lt(a, b)
+                | IrFact::Le(a, b)
+                | IrFact::Gt(a, b)
+                | IrFact::Ge(a, b) => {
+                    walk_atom(env, a, None, &mut out);
+                    walk_atom(env, b, None, &mut out);
+                }
+            }
+        }
+        for a in &r.actions {
+            match a {
+                IrAction::Insert(t, xs) | IrAction::Delete(t, xs) | IrAction::Subsume(t, xs) => {
+                    if let Some(&tid) = env.table_ids.get(t) {
+                        let cols = &env.vtables[tid].cols;
+                        for (i, x) in xs.iter().enumerate() {
+                            walk_atom(env, x, cols.get(i).copied(), &mut out);
+                        }
+                    }
+                }
+                IrAction::Union(x, y) => {
+                    walk_atom(env, x, None, &mut out);
+                    walk_atom(env, y, None, &mut out);
+                }
+                IrAction::Call(_, xs) => {
+                    for x in xs {
+                        walk_atom(env, x, None, &mut out);
+                    }
+                }
+                IrAction::Panic(_) => {}
+            }
+        }
+    }
+    out
+}
+
 impl<'a, 'b> RuleCompiler<'a, 'b> {
     fn new(
         env: &'b mut SchemaEnv<'a>,
         consts: &[VmLit],
         const_map: &'b HashMap<VmLit, usize>,
+        arg_sorts: &HashMap<u32, usize>,
         used_idxs: &'b mut Vec<usize>,
     ) -> Self {
         let reg_sorts: Vec<usize> = consts
             .iter()
             .map(|c| match c {
-                VmLit::Int(_) | VmLit::Arg(_) => env.s_i64,
+                VmLit::Int(_) => env.s_i64,
+                VmLit::Arg(n) => arg_sorts.get(n).copied().unwrap_or(env.s_i64),
                 VmLit::Str(_) => env.s_str,
                 VmLit::Bool(_) => env.s_bool,
                 VmLit::Unit => env.s_unit,
@@ -1844,7 +1938,11 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
 
     fn infer_act_atom_sort(&self, atom: &IrAtom) -> Option<usize> {
         match atom {
-            IrAtom::Int(_) | IrAtom::Arg(_) => Some(self.env.s_i64),
+            IrAtom::Int(_) => Some(self.env.s_i64),
+            IrAtom::Arg(n) => self
+                .const_map
+                .get(&VmLit::Arg(*n))
+                .and_then(|&r| self.reg_sorts.get(r).copied()),
             IrAtom::Bool(_) => Some(self.env.s_bool),
             IrAtom::Str(_) => Some(self.env.s_str),
             IrAtom::Unit => Some(self.env.s_unit),
@@ -2156,6 +2254,7 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
         }
 
         let (consts, const_map) = collect_ruleset_consts(&rs.rules);
+        let arg_sorts = infer_arg_sorts(&env, &rs.rules);
         let mut used_idxs: Vec<usize> = Vec::new();
         let mut roots = Vec::with_capacity(rs.rules.len());
         let mut first = Vec::with_capacity(rs.rules.len());
@@ -2168,7 +2267,8 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
             }
             // Seminaive variants for `roots`
             if flat.pos.is_empty() {
-                let rc = RuleCompiler::new(&mut env, &consts, &const_map, &mut used_idxs);
+                let rc =
+                    RuleCompiler::new(&mut env, &consts, &const_map, &arg_sorts, &mut used_idxs);
                 roots.push(rc.compile_variant(i, &r.name, &flat, &r.actions, &[], &mut nodes)?);
             } else {
                 for v in 0..flat.pos.len() {
@@ -2183,7 +2283,13 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
                             }
                         })
                         .collect();
-                    let rc = RuleCompiler::new(&mut env, &consts, &const_map, &mut used_idxs);
+                    let rc = RuleCompiler::new(
+                        &mut env,
+                        &consts,
+                        &const_map,
+                        &arg_sorts,
+                        &mut used_idxs,
+                    );
                     roots.push(
                         rc.compile_variant(i, &r.name, &flat, &r.actions, &slices, &mut nodes)?,
                     );
@@ -2191,7 +2297,7 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
             }
             // Naive variant (`Slice::All`) for `first`
             let all_slices = vec![2usize; flat.pos.len()];
-            let rc = RuleCompiler::new(&mut env, &consts, &const_map, &mut used_idxs);
+            let rc = RuleCompiler::new(&mut env, &consts, &const_map, &arg_sorts, &mut used_idxs);
             first.push(rc.compile_variant(
                 i,
                 &r.name,
@@ -2255,7 +2361,7 @@ fn serialize_tegg(
         w.u32(0); // symmetries
         w.u32(u32::MAX);
         w.u32(u32::MAX); // cost = None
-        w.u32(0); // unextractable = false
+        w.u32(u32::from(t.unextractable)); // unextractable
         w.u32(0); // has_default = false
         w.u32(0); // default = 0
     }

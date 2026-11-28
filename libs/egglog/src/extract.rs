@@ -301,7 +301,7 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         let schema = db.schema();
         let constructors = schema
             .tables()
-            .filter(|(_, t)| t.kind() == TableKind::Constructor);
+            .filter(|(_, t)| t.kind() == TableKind::Constructor && !t.is_unextractable());
         let made = constructors
             .map(|(_, t)| *t.columns().last().expect("an output"))
             .collect();

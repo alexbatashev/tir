@@ -1006,3 +1006,118 @@ pub let run: Schedule = Schedule::Seq(List(
     slots.sort_unstable();
     assert_eq!(slots, vec![0, 1, 2]);
 }
+
+#[test]
+fn opaque_eq_sort_and_fresh_constructor_allocate_and_extract_as_leaves() {
+    let mut checked = compile_source(
+        r#"
+use std::core::*;
+
+pub type BlockId;
+extract egglog BlockId => "BlockId";
+extract rust BlockId => "BlockId";
+
+pub enum Ref {
+    At(BlockId),
+}
+
+let merge_sets: (Set<BlockId>, Set<BlockId>) -> Set<BlockId>;
+extract egglog merge_sets => "set-union";
+
+let FreshBlock: Fresh<(Int, String), BlockId>;
+pub let Block: Table<(Int, String), BlockId, Merge::Unique>;
+pub let AllBlocks: Table<Int, Set<BlockId>, Merge::With(merge_sets)>;
+pub let RootRef: Table<Int, Ref, Merge::Unique>;
+
+let make_blocks: Rule(() -> (
+    Block(0, "entry", FreshBlock(0, "entry")),
+    Block(1, "exit", FreshBlock(1, "exit")),
+    Block(2, "entry_dup", FreshBlock(0, "entry")),
+    AllBlocks(0, set_of(List(FreshBlock(0, "entry"), FreshBlock(1, "exit")))),
+    RootRef(0, Ref::At(FreshBlock(0, "entry")))
+));
+
+pub let run: Schedule = Schedule::Once(List(make_blocks));
+"#,
+    )
+    .unwrap();
+    let ml = checked
+        .erase_for_mode(None, tir_cdsl::erase::EraseMode::Program)
+        .unwrap();
+    let bundle = ml
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            tir_cdsl::erase::MlDecl::ProgramBundle(b) => Some(b),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut engine = EGraph::default();
+    let db = engine.database_mut();
+    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
+    let mut program = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+    let sched = match &bundle.schedules[0].schedule {
+        tir_cdsl::tegg::IrSchedule::Run(rs, 1) => Schedule::run(rs),
+        other => panic!("unexpected schedule: {other:?}"),
+    };
+    program.run(db, &sched, &[]).unwrap();
+
+    let fresh_tbl = db.table("FreshBlock").unwrap();
+    assert!(db.schema().table(fresh_tbl).is_unextractable());
+
+    let block_tbl = db.table("Block").unwrap();
+    let entry = db
+        .lookup(block_tbl, &[db.base(0_i64), db.base("entry".to_owned())])
+        .unwrap();
+    let exit = db
+        .lookup(block_tbl, &[db.base(1_i64), db.base("exit".to_owned())])
+        .unwrap();
+    let entry_dup = db
+        .lookup(
+            block_tbl,
+            &[db.base(2_i64), db.base("entry_dup".to_owned())],
+        )
+        .unwrap();
+    assert_eq!(db.find(entry), db.find(entry_dup));
+    assert_ne!(db.find(entry), db.find(exit));
+
+    let all_tbl = db.table("AllBlocks").unwrap();
+    let all_val = db.lookup(all_tbl, &[db.base(0_i64)]).unwrap();
+    let all_set = db
+        .container_value::<tir_egglog::sort::SetContainer>(all_val)
+        .unwrap();
+    assert_eq!(all_set.data.len(), 2);
+
+    // BlockId only has an `:unextractable` constructor (`FreshBlock`), so
+    // TreeExtractor and commit_extracted_in must treat it as a leaf EqSort.
+    let root_tbl = db.table("RootRef").unwrap();
+    let root_ref = db.lookup(root_tbl, &[db.base(0_i64)]).unwrap();
+    let extractor = tir_egglog::Extractor::new(db);
+    let (dag, term) = extractor.best(root_ref).unwrap();
+    let tir_egglog::Term::App(head, args) = dag.get(term) else {
+        panic!("expected Ref::At term");
+    };
+    assert_eq!(head, "Ref::At");
+    assert_eq!(args.len(), 1);
+    assert_eq!(
+        dag.get(args[0]),
+        &tir_egglog::Term::Var(format!("BlockId#{}", db.find(entry).raw()))
+    );
+    drop(extractor);
+
+    let mark = db.mark();
+    let color = db.color(&[]);
+    db.commit_extracted_in(
+        color,
+        mark,
+        &[tir_egglog::ExtractRoot::Table(root_tbl)],
+        &[],
+        tir_egglog::extract::DEFAULT_COST_MODEL,
+    )
+    .unwrap();
+    let after = db.lookup(root_tbl, &[db.base(0_i64)]).unwrap();
+    let at_tbl = db.table("Ref::At").unwrap();
+    let expected = db.lookup(at_tbl, &[db.find(entry)]).unwrap();
+    assert_eq!(db.find(after), db.find(expected));
+}
