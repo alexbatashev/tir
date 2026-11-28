@@ -901,3 +901,110 @@ fn commit_extracted_keeps_scalar_containers_colliding_with_dead_ids() -> Result<
     assert_eq!(dag1.to_string(t1), "(Kept (vec-of 0))");
     Ok(())
 }
+
+#[test]
+fn commit_extracted_carries_wrapper_ctors_and_preserves_live_owner_values() -> Result<(), Error> {
+    use tir_egglog::extract::DEFAULT_COST_MODEL;
+    use tir_egglog::{ExtractRoot, SortKind};
+
+    let mut db = Database::new();
+    let int = db.sort("i64")?;
+    let region_s = db.add_sort("RegionId", SortKind::Eq);
+    let op_s = db.add_sort("OpId", SortKind::Eq);
+    let val_s = db.add_sort("ValId", SortKind::Eq);
+    let def_s = db.add_sort("Def", SortKind::Eq);
+    let expr_s = db.add_sort("Expr", SortKind::Eq);
+
+    let def_port = db.add_constructor("DefPort", &[region_s], def_s);
+    let def_res = db.add_constructor("DefRes", &[op_s], def_s);
+    let fresh_op = db.add_constructor("FreshOp", &[int], op_s);
+    let fresh_val = db.add_constructor("FreshVal", &[int], val_s);
+    db.set_unextractable(fresh_op, true);
+    db.set_unextractable(fresh_val, true);
+
+    let expr_param = db.add_constructor("ExprParam", &[val_s], expr_s);
+    let expr_mul = db.add_constructor("ExprMul", &[val_s, op_s, expr_s], expr_s);
+    let expr_zero = db.add_constructor("ExprZero", &[val_s, op_s], expr_s);
+
+    let region_tbl = db.add_relation("Region", &[region_s]);
+    let op_tbl = db.add_relation("Operation", &[op_s]);
+    let val_tbl = db.add_function("Value", &[def_s, int], val_s, Merge::AssertEq);
+    let yield_tbl = db.add_function("Yield", &[region_s, int], expr_s, Merge::AssertEq);
+
+    // Build: region r with param arg0, live_call returning (r0, r1), dead mul = r0 * 0,
+    // Yield(r, 0) = mul, Yield(r, 1) = r1.
+    let k0 = db.base(0_i64);
+    let k1 = db.base(1_i64);
+    let r = db.fresh(region_s);
+    let arg0 = db.fresh(val_s);
+    let live_call = db.fresh(op_s);
+    let r0 = db.fresh(val_s);
+    let r1 = db.fresh(val_s);
+    let dead_mul = db.fresh(op_s);
+    let mul_val = db.fresh(val_s);
+
+    db.insert(region_tbl, &[r])?;
+    for op in [live_call, dead_mul] {
+        db.insert(op_tbl, &[op])?;
+    }
+    let d_port = db.entry(def_port, &[r])?;
+    let d_call = db.entry(def_res, &[live_call])?;
+    let d_mul = db.entry(def_res, &[dead_mul])?;
+    db.insert(val_tbl, &[d_port, k0, arg0])?;
+    db.insert(val_tbl, &[d_call, k0, r0])?;
+    db.insert(val_tbl, &[d_call, k1, r1])?;
+    db.insert(val_tbl, &[d_mul, k0, mul_val])?;
+
+    let e_arg0 = db.entry(expr_param, &[arg0])?;
+    let e_r0 = db.entry(expr_zero, &[r0, live_call])?;
+    let e_r1 = db.entry(expr_zero, &[r1, live_call])?;
+    let e_mul = db.entry(expr_mul, &[mul_val, dead_mul, e_r0])?;
+    db.insert(yield_tbl, &[r, k0, e_mul])?;
+    db.insert(yield_tbl, &[r, k1, e_r1])?;
+    let _ = e_arg0;
+    db.rebuild()?;
+
+    // In color, simplify `e_mul` to a freshly allocated `Zero` op + value,
+    // plus create an unchosen speculative op that must NOT survive commit.
+    let mark = db.mark();
+    let color = db.color(&[]);
+    let c_op = db.fresh(op_s);
+    let c_val = db.fresh(val_s);
+    let d_c = db.fresh(def_s);
+    let e_zero = db.fresh(expr_s);
+    db.insert_in(color, fresh_op, &[k0, c_op])?;
+    db.insert_in(color, fresh_val, &[k0, c_val])?;
+    db.insert_in(color, def_res, &[c_op, d_c])?;
+    db.insert_in(color, op_tbl, &[c_op])?;
+    db.insert_in(color, val_tbl, &[d_c, k0, c_val])?;
+    db.insert_in(color, expr_zero, &[c_val, c_op, e_zero])?;
+    db.union_in(color, e_mul, e_zero);
+
+    let spec_op = db.fresh(op_s);
+    let spec_val = db.fresh(val_s);
+    let d_spec = db.fresh(def_s);
+    db.insert_in(color, fresh_op, &[k1, spec_op])?;
+    db.insert_in(color, fresh_val, &[k1, spec_val])?;
+    db.insert_in(color, def_res, &[spec_op, d_spec])?;
+    db.insert_in(color, op_tbl, &[spec_op])?;
+    db.insert_in(color, val_tbl, &[d_spec, k0, spec_val])?;
+    db.rebuild()?;
+
+    db.commit_extracted_in(
+        color,
+        mark,
+        &[ExtractRoot::Table(yield_tbl)],
+        &[op_tbl, val_tbl],
+        DEFAULT_COST_MODEL,
+    )?;
+
+    // Dead mul is swept, speculative op was dropped, live_call + new zero remain.
+    assert_eq!(db.rows(op_tbl).count(), 2);
+    // Region param arg0, both results (r0, r1) of live_call, and new zero result all survive;
+    // dead_mul's result was swept.
+    assert_eq!(db.lookup(val_tbl, &[d_port, k0]), Some(arg0));
+    assert_eq!(db.lookup(val_tbl, &[d_call, k0]), Some(r0));
+    assert_eq!(db.lookup(val_tbl, &[d_call, k1]), Some(r1));
+    assert_eq!(db.rows(val_tbl).count(), 4);
+    Ok(())
+}

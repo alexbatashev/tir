@@ -765,6 +765,7 @@ enum CarryCell {
     Raw(Value),
     Eq(Value),
     Container(SortId, Vec<CarryCell>),
+    Ctor(TableId, Vec<CarryCell>),
 }
 
 struct CommitPlan {
@@ -1177,82 +1178,183 @@ impl Database {
         if dead_candidates.is_empty() {
             return IdSet::default();
         }
-
-        let mut protected = new_live.clone();
-        let mut stack = Vec::new();
-        for t in 0..self.tables.len() {
-            let tid = TableId::new(t);
-            let table = &self.tables[t];
-            if table.live_len() == 0 || table.schema.ids.is_empty() {
-                continue;
-            }
-            let cols = table.schema.columns.clone();
-            match table.schema.kind {
-                TableKind::Constructor => {
-                    let keys = table.schema.keys;
-                    for row in 0..table.len() as u32 {
-                        if !table.is_live(row) {
-                            continue;
-                        }
-                        let out = table.cell(row, keys);
-                        if !dead_candidates.contains(&out) {
-                            for (col, &sort) in cols[..keys].iter().enumerate() {
-                                let cell = Value::new(table.cell(row, col));
-                                self.push_base_eqs(sort, cell, &mut protected, &mut stack);
-                            }
-                        }
-                    }
-                }
-                TableKind::Function | TableKind::Relation if !carried_set.contains(&tid) => {
-                    for row in 0..table.len() as u32 {
-                        if !table.is_live(row) {
-                            continue;
-                        }
-                        for (col, &sort) in cols.iter().enumerate() {
-                            let cell = Value::new(table.cell(row, col));
-                            self.push_base_eqs(sort, cell, &mut protected, &mut stack);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
         let ctors: Vec<TableId> = (0..self.tables.len())
             .filter(|&t| self.tables[t].schema.kind == TableKind::Constructor)
             .map(TableId::new)
             .collect();
-        while let Some(class) = stack.pop() {
-            if !dead_candidates.contains(&class) {
-                continue;
-            }
-            for &tid in &ctors {
-                let table = &self.tables[tid.index()];
-                let keys = table.schema.keys;
-                let cols = &table.schema.columns;
-                for row in 0..table.len() as u32 {
-                    if table.is_live(row) && table.cell(row, keys) == class {
-                        for (col, &sort) in cols[..keys].iter().enumerate() {
-                            let cell = Value::new(table.cell(row, col));
-                            self.push_base_eqs(sort, cell, &mut protected, &mut stack);
-                        }
-                    }
-                }
-            }
-        }
-
+        let protected = self.collect_protected(new_live, &dead_candidates, carried_set, &ctors);
         let truly_dead: IdSet = dead_candidates.difference(&protected).copied().collect();
         if truly_dead.is_empty() {
             return truly_dead;
         }
+        let dead_ids = self.close_dead_ids(&truly_dead, &protected, &ctors);
+        self.remove_dead_rows(&dead_ids, carried_set);
+        truly_dead
+    }
 
-        let dead_vec: Vec<u32> = truly_dead.iter().copied().collect();
-        let dead_ids: IdSet = self
-            .containers
-            .holding(&dead_vec, &|id| self.uf.find(id))
-            .into_iter()
+    fn collect_protected(
+        &self,
+        new_live: &IdSet,
+        dead_candidates: &IdSet,
+        carried_set: &HashSet<TableId, FxBuildHasher>,
+        ctors: &[TableId],
+    ) -> IdSet {
+        let mut protected = new_live.clone();
+        let mut stack: Vec<u32> = new_live.iter().copied().collect();
+        for t in 0..self.tables.len() {
+            let tid = TableId::new(t);
+            let table = &self.tables[t];
+            if table.live_len() == 0
+                || table.schema.ids.is_empty()
+                || carried_set.contains(&tid)
+                || !matches!(table.schema.kind, TableKind::Function | TableKind::Relation)
+            {
+                continue;
+            }
+            for row in 0..table.len() as u32 {
+                if !table.is_live(row) {
+                    continue;
+                }
+                for (col, &sort) in table.schema.columns.iter().enumerate() {
+                    let cell = Value::new(table.cell(row, col));
+                    self.push_base_eqs(sort, cell, &mut protected, &mut stack);
+                }
+            }
+        }
+
+        let carried_fns: Vec<TableId> = carried_set
+            .iter()
+            .copied()
+            .filter(|&tid| self.tables[tid.index()].schema.kind == TableKind::Function)
             .collect();
+        loop {
+            while let Some(class) = stack.pop() {
+                self.push_ctor_children(class, ctors, &mut protected, &mut stack);
+            }
+            let before = protected.len();
+            for &tid in &carried_fns {
+                self.protect_live_fn_outputs(
+                    tid,
+                    dead_candidates,
+                    ctors,
+                    &mut protected,
+                    &mut stack,
+                );
+            }
+            if protected.len() == before {
+                break;
+            }
+        }
+        protected
+    }
 
+    fn push_ctor_children(
+        &self,
+        class: u32,
+        ctors: &[TableId],
+        seen: &mut IdSet,
+        stack: &mut Vec<u32>,
+    ) {
+        for &tid in ctors {
+            let table = &self.tables[tid.index()];
+            let keys = table.schema.keys;
+            let cols = &table.schema.columns;
+            for row in 0..table.len() as u32 {
+                if table.is_live(row) && table.cell(row, keys) == class {
+                    for (col, &sort) in cols[..keys].iter().enumerate() {
+                        let cell = Value::new(table.cell(row, col));
+                        self.push_base_eqs(sort, cell, seen, stack);
+                    }
+                }
+            }
+        }
+    }
+
+    fn protect_live_fn_outputs(
+        &self,
+        tid: TableId,
+        dead_candidates: &IdSet,
+        ctors: &[TableId],
+        protected: &mut IdSet,
+        stack: &mut Vec<u32>,
+    ) {
+        let table = &self.tables[tid.index()];
+        if table.live_len() == 0 {
+            return;
+        }
+        let keys = table.schema.keys;
+        let cols = &table.schema.columns;
+        let out_sort = cols[keys];
+        if !matches!(
+            self.schema().sort(out_sort).kind(),
+            SortKind::Eq | SortKind::Container(_)
+        ) {
+            return;
+        }
+        let live_outs: Vec<Value> = (0..table.len() as u32)
+            .filter(|&row| {
+                table.is_live(row)
+                    && cols[..keys].iter().enumerate().all(|(col, &sort)| {
+                        self.base_value_alive(
+                            sort,
+                            Value::new(table.cell(row, col)),
+                            dead_candidates,
+                            protected,
+                            ctors,
+                        )
+                    })
+            })
+            .map(|row| Value::new(table.cell(row, keys)))
+            .collect();
+        for out in live_outs {
+            self.push_base_eqs(out_sort, out, protected, stack);
+        }
+    }
+
+    fn close_dead_ids(&self, truly_dead: &IdSet, protected: &IdSet, ctors: &[TableId]) -> IdSet {
+        let mut dead_ids = truly_dead.clone();
+        loop {
+            let before = dead_ids.len();
+            let dead_vec: Vec<u32> = dead_ids.iter().copied().collect();
+            for cid in self.containers.holding(&dead_vec, &|id| self.uf.find(id)) {
+                if !protected.contains(&cid) {
+                    dead_ids.insert(cid);
+                }
+            }
+            for &tid in ctors {
+                let table = &self.tables[tid.index()];
+                if table.live_len() == 0 || table.schema.ids.is_empty() {
+                    continue;
+                }
+                let keys = table.schema.keys;
+                for row in 0..table.len() as u32 {
+                    if !table.is_live(row) {
+                        continue;
+                    }
+                    let out = table.cell(row, keys);
+                    if !protected.contains(&out)
+                        && table
+                            .schema
+                            .ids
+                            .iter()
+                            .any(|&col| col < keys && dead_ids.contains(&table.cell(row, col)))
+                    {
+                        dead_ids.insert(out);
+                    }
+                }
+            }
+            if dead_ids.len() == before {
+                break;
+            }
+        }
+        dead_ids
+    }
+
+    fn remove_dead_rows(
+        &mut self,
+        dead_ids: &IdSet,
+        carried_set: &HashSet<TableId, FxBuildHasher>,
+    ) {
         for t in 0..self.tables.len() {
             let tid = TableId::new(t);
             let is_ctor = self.tables[t].schema.kind == TableKind::Constructor;
@@ -1286,7 +1388,26 @@ impl Database {
             }
             self.tables[t].maybe_compact();
         }
-        truly_dead
+    }
+
+    fn base_value_alive(
+        &self,
+        sort: SortId,
+        value: Value,
+        dead_candidates: &IdSet,
+        protected: &IdSet,
+        ctors: &[TableId],
+    ) -> bool {
+        let mut seen = IdSet::default();
+        let mut stack = Vec::new();
+        self.push_base_eqs(sort, value, &mut seen, &mut stack);
+        while let Some(class) = stack.pop() {
+            if dead_candidates.contains(&class) && !protected.contains(&class) {
+                return false;
+            }
+            self.push_ctor_children(class, ctors, &mut seen, &mut stack);
+        }
+        true
     }
 
     fn restore_carried(
@@ -1339,6 +1460,13 @@ impl Database {
                     .collect::<Option<_>>()?;
                 let arcsort = self.schema().sort(sort).arcsort().clone();
                 crate::sort::rebuilt(&arcsort)?(self, data)
+            }
+            CarryCell::Ctor(table, children) => {
+                let key: Vec<Value> = children
+                    .into_iter()
+                    .map(|e| self.resolve_carry_cell(e, mark, color_to_base, truly_dead))
+                    .collect::<Option<_>>()?;
+                self.entry(table, &key).ok()
             }
         }
     }
@@ -1422,14 +1550,24 @@ fn snapshot_carried(
     carried: &[TableId],
     planned_eqs: &IdSet,
 ) -> Vec<(TableId, Vec<CarryCell>)> {
+    let ctors: Vec<TableId> = db
+        .schema()
+        .tables()
+        .filter(|(_, t)| t.kind() == TableKind::Constructor && !t.is_unextractable())
+        .map(|(id, _)| id)
+        .collect();
     let mut rows = Vec::new();
+    let mut visiting = IdSet::default();
     for &table in carried {
         let cols = db.schema().table(table).columns().to_vec();
         for row in db.rows_in(color, table) {
+            visiting.clear();
             let cells: Option<Vec<CarryCell>> = row
                 .values()
                 .zip(&cols)
-                .map(|(v, &s)| snapshot_carry_cell(db, color, mark, v, s, planned_eqs))
+                .map(|(v, &s)| {
+                    snapshot_carry_cell(db, color, mark, v, s, planned_eqs, &ctors, &mut visiting)
+                })
                 .collect();
             if let Some(cells) = cells {
                 rows.push((table, cells));
@@ -1439,6 +1577,7 @@ fn snapshot_carried(
     rows
 }
 
+#[allow(clippy::too_many_arguments)]
 fn snapshot_carry_cell(
     db: &Database,
     color: Color,
@@ -1446,6 +1585,8 @@ fn snapshot_carry_cell(
     value: Value,
     sort: SortId,
     planned_eqs: &IdSet,
+    ctors: &[TableId],
+    visiting: &mut IdSet,
 ) -> Option<CarryCell> {
     let arcsort = db.schema().sort(sort).arcsort();
     if arcsort.is_container_sort() {
@@ -1463,17 +1604,50 @@ fn snapshot_carry_cell(
             .into_iter()
             .map(|(s, v)| {
                 let sid = db.schema().sort_named(s.name())?;
-                snapshot_carry_cell(db, color, mark, v, sid, planned_eqs)
+                snapshot_carry_cell(db, color, mark, v, sid, planned_eqs, ctors, visiting)
             })
             .collect::<Option<Vec<_>>>()?;
         return Some(CarryCell::Container(sort, elems));
     }
     if arcsort.is_eq_sort() {
         let canon = db.find_in(color, value);
-        if canon.raw() >= mark && !planned_eqs.contains(&canon.raw()) {
+        if canon.raw() < mark || planned_eqs.contains(&canon.raw()) {
+            return Some(CarryCell::Eq(canon));
+        }
+        if !visiting.insert(canon.raw()) {
             return None;
         }
-        return Some(CarryCell::Eq(canon));
+        let mut found = None;
+        for &table in ctors {
+            let schema = db.schema().table(table);
+            let keys = schema.key_arity();
+            let cols = schema.columns();
+            if cols[keys] != sort {
+                continue;
+            }
+            for row in db.rows_in(color, table).filter(|r| !r.is_subsumed()) {
+                if db.find_in(color, row[keys]) != canon {
+                    continue;
+                }
+                if let Some(children) = row
+                    .values()
+                    .take(keys)
+                    .zip(&cols[..keys])
+                    .map(|(v, &s)| {
+                        snapshot_carry_cell(db, color, mark, v, s, planned_eqs, ctors, visiting)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                {
+                    found = Some(CarryCell::Ctor(table, children));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        visiting.remove(&canon.raw());
+        return found;
     }
     Some(CarryCell::Raw(value))
 }
